@@ -109,6 +109,8 @@ struct PetLook: Equatable {
         ("missing", "an answer failed: the Claude or Codex tool isn't installed"), ("offline", "an answer failed: no internet connection"),
         ("approval", "the answer is waiting for the user to approve something"), ("longwait", "an answer is taking a long time"),
         ("wakeup", "the Mac woke up (or was unlocked) after a while"), ("moved", "its screen was disconnected, so it moved to another"),
+        ("petHead", "petted on the head, or leaning into it"), ("tickle", "tickled (rubbed on the belly)"), ("highfive", "giving a high five while petted"),
+        ("petMagic", "so happy from petting it blooms, floats or sees a rainbow"), ("zoomies", "petted on and on: it dashes about with joy"),
     ]
 
     var palette: PetColors { PetColors(self) }

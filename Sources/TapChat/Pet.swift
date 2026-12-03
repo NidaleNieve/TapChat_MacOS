@@ -66,7 +66,7 @@ struct PetPose: Equatable {
 // A thing in an idle scene, from the body's bottom centre (y up). `hand` is
 // where a string starts (balloon, yo-yo); `angle` in degrees; `phase` 0…1.
 struct PetProp: Equatable {
-    enum Kind { case plane, ball, book, cloud, balloon, cup, yoyo, can, cookie }
+    enum Kind { case plane, ball, book, cloud, balloon, cup, yoyo, can, cookie, rainbow }
     var kind: Kind
     var x: CGFloat, y: CGFloat
     var angle: CGFloat = 0
@@ -75,7 +75,8 @@ struct PetProp: Equatable {
 }
 
 struct PetParticle: Identifiable {
-    enum Kind { case heart, note, z, sparkle, sweat, bang, question, dust, tear, star, snowflake, battery, key, noSignal }
+    enum Kind { case heart, note, z, sparkle, sweat, bang, question, dust, tear, star, snowflake, battery, key, noSignal
+        case flower, petal, bubble, tilde, purr, hehe, bigHeart }
     let id: Int
     let kind: Kind
     let born: Double
@@ -139,6 +140,8 @@ final class PetController: NSObject {
         case backflip, jumpingJacks, blowKiss, peekaboo, bubblegum, vibe, snack, snow
         // When an answer fails: out of usage, signed out, offline.
         case drained, confused, lostSignal
+        // Petted: on the head, the belly or a side, gently or rubbed, and on and on.
+        case headPat, bloom, leanIn, nuzzle, tickle, bellyUp, happyKick, hug, highFive, sparkleEyes, floaty, rainbow, curlUp, zoomies
     }
     struct Act { let kind: ActKind; let start: Double; let duration: Double; let side: CGFloat; var fired = 0 }
 
@@ -236,6 +239,10 @@ final class PetController: NSObject {
     private var holding = false
     private var mouseVX: CGFloat = 0, mouseAX: CGFloat = 0
     private var ropeTheta: CGFloat = 0, ropeOmega: CGFloat = 0
+    private var rope = PetRope()
+    // The cursor (DebugHooks can stand in for it, to test dragging).
+    var debugMouse: NSPoint?
+    private var cursor: NSPoint { debugMouse ?? NSEvent.mouseLocation }
     private var shakes: [Double] = []
     private var lastShakeDir: CGFloat = 0
     private var dragSamples: [(t: Double, p: NSPoint)] = []
@@ -612,6 +619,20 @@ final class PetController: NSObject {
         case .drained: 3.4
         case .confused: 2.6
         case .lostSignal: 3.0
+        case .headPat: 2.0
+        case .bloom: 2.6
+        case .leanIn: 2.4
+        case .nuzzle: 2.2
+        case .tickle: 2.0
+        case .bellyUp: 2.6
+        case .happyKick: 1.8
+        case .hug: 2.2
+        case .highFive: 1.4
+        case .sparkleEyes: 2.0
+        case .floaty: 2.8
+        case .rainbow: 3.2
+        case .curlUp: 2.6
+        case .zoomies: 1.8
         }
     }
 
@@ -700,6 +721,46 @@ final class PetController: NSObject {
             emit(.key, life: 1.8, x: -18, y: 0, vy: 14, delay: 0.3)
         case .lostSignal:
             emit(.noSignal, life: 2.2, x: 0, y: 6, vy: 6, delay: 0.2)
+        case .headPat:
+            sprout.v += 320
+            emit(.sparkle, count: 2, spread: 20, life: 0.7, y: 4, vy: 24, delay: 0.5)
+        case .bloom:
+            emit(.flower, count: 4, spread: 28, life: 1.7, y: 6, vy: 30, delay: 0.3)
+        case .leanIn:
+            emit(.tilde, count: 3, spread: 14, life: 1.4, x: 18 * sd, y: -6, vy: 22, delay: 0.55)
+        case .nuzzle:
+            emit(.tilde, count: 2, spread: 10, life: 1.3, x: 26 * sd, y: -20, vy: 20, delay: 0.6)
+            emit(.sparkle, count: 2, spread: 10, life: 0.7, x: 30 * sd, y: -28, vy: 16, delay: 0.5)
+        case .tickle:
+            emit(.hehe, count: 3, spread: 26, life: 1.1, x: 0, y: -10, vy: 30, delay: 0.5)
+        case .bellyUp:
+            emit(.star, count: 3, spread: 24, life: 1.2, x: 20 * sd, y: -30, vy: 26, delay: 0.4)
+        case .happyKick:
+            emit(.note, count: 2, spread: 16, life: 1.3, x: -12 * sd, vy: 26, delay: 0.5)
+        case .hug:
+            emit(.bigHeart, life: 1.6, x: 0, y: -8, vy: 22, delay: 0.5)
+        case .highFive:
+            break
+        case .sparkleEyes:
+            emit(.star, count: 4, spread: 30, life: 1.1, y: 0, vy: 30, delay: 0.2)
+        case .floaty:
+            emit(.petal, count: 5, spread: 50, life: 2.2, y: 60, vx: 6, vy: -22, delay: 0.35)
+        case .rainbow:
+            break
+        case .curlUp:
+            emit(.tilde, count: 2, spread: 8, life: 1.6, x: 20, y: -4, vy: 16, delay: 0.8)
+        case .zoomies:
+            // A dash to one side and straight back, too happy to stand still.
+            if let e = edges(for: screen) {
+                let x0 = window.frame.origin.x
+                walkSpeed = 230; forceWalk = true
+                walkTo = min(max(x0 + 80 * sd, e.left), e.right)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    guard let self, self.act?.kind == .zoomies, !self.holding, self.flyTo == nil else { return }
+                    self.walkSpeed = 230; self.forceWalk = true; self.walkTo = x0
+                }
+            }
+            emit(.dust, count: 4, spread: 10, life: 0.5, x: -26 * sd, y: -Self.bodyH - 2, vx: -40 * sd, vy: 6, delay: 0.12)
         default: break
         }
     }
@@ -844,11 +905,15 @@ final class PetController: NSObject {
         holding = true
         outing = nil
         forceWalk = false
-        let m = NSEvent.mouseLocation, o = window.frame.origin
-        grabStart = CGPoint(x: m.x - o.x, y: m.y - o.y - Self.holdRaise * pose.rope)
+        let m = cursor, o = window.frame.origin
+        // Picked up mid-jump: from where it's drawn, not from the floor.
+        grabStart = CGPoint(x: m.x - o.x, y: m.y - o.y - Self.holdRaise * pose.rope - max(0, pose.lift))
         grab = 0
         mouseVX = 0; mouseAX = 0
         ropeTheta = 0; ropeOmega = 0
+        rope.start(at: m)
+        // Stretched a little as it's lifted, rather than snapping into place.
+        squash.v -= 3
         walkTo = nil
         flyTo = nil
         launches = []
@@ -868,7 +933,8 @@ final class PetController: NSObject {
     private var grabStart = CGPoint.zero
     private var grab: CGFloat = 0
     private func placeHeld(_ m: NSPoint) {
-        let e = 1 - pow(1 - grab, 3)
+        // Eased in and out (smootherstep): no jolt as it's picked up, none as it settles.
+        let e = grab * grab * grab * (grab * (grab * 6 - 15) + 10)
         let cx = grabStart.x + (Self.hand.x - grabStart.x) * e
         let cy = grabStart.y + (Self.hand.y - grabStart.y) * e
         window.setFrameOrigin(NSPoint(x: m.x - cx, y: m.y - cy - Self.holdRaise * e))
@@ -876,7 +942,7 @@ final class PetController: NSObject {
     }
 
     private func dragged() {
-        placeHeld(NSEvent.mouseLocation)
+        placeHeld(cursor)
         dragSamples.append((CACurrentMediaTime(), window.frame.origin))
         if dragSamples.count > 10 { dragSamples.removeFirst() }
     }
@@ -1006,7 +1072,7 @@ final class PetController: NSObject {
             return
         }
 
-        let mouse = NSEvent.mouseLocation
+        let mouse = cursor
         let body = bodyRect
         let over = holding || (mood != .flying && mood != .leaving && body.insetBy(dx: -4, dy: -4).contains(mouse))
         if window.ignoresMouseEvents == over { window.ignoresMouseEvents = !over }
@@ -1100,10 +1166,18 @@ final class PetController: NSObject {
             // Keep the current place while it's clear, so it doesn't hop about.
             let chosen = clear(brain.bubbleSide) && (brain.bubbleSide == 0 || !clear(0)) ? brain.bubbleSide : (side ?? 0)
             if chosen != brain.bubbleSide { brain.bubbleSide = chosen }
-            front = side == nil && !chats.isEmpty
+            // Once in front for this bubble, it stays there till the bubble
+            // ends (else it flips over and under the chat as it moves).
+            front = !chats.isEmpty && (side == nil || window.level != .floating)
         }
+        // Held or thrown, it's in your hand: over the chat the whole time.
+        if holding || flyTo != nil { front = true }
         let level: NSWindow.Level = front ? NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1) : .floating
-        if window.level != level { window.level = level }
+        if window.level != level {
+            window.level = level
+            // Back down: behind the chat again, where it usually is.
+            if !front, chat.panel.isVisible { window.order(.below, relativeTo: chat.panel.windowNumber) }
+        }
     }
 
     // Away from the keyboard (checked twice a second): sleepy, then asleep.
@@ -1379,15 +1453,11 @@ final class PetController: NSObject {
             if hoverSince == nil { hoverSince = t }
             rubbed += moved
             if (t - hoverSince! > 0.9 || rubbed > 260), t - lastLoved > 2.6 {
+                let rubbing = rubbed > 260
                 lastLoved = t
                 rubbed = 0
                 setMood(.love, for: 2.4)
-                perform([ActKind.purr, .giggle, .melt, .wiggle, .blushHide][Int.random(in: 0..<5)], t)
-                emit(.heart, count: 3, spread: 22, life: 1.5)
-                if chance(0.35) {
-                    say(line("pet", ["hehe", "💕", "purr~", "more pets pls", "that tickles!", "mmm…", "best day ever", "again! again!",
-                                     "*happy noises*", "you're nice", "🥰", "hehehe stop it", "right there!", "so soft…"]), for: 1.5)
-                }
+                petted(t, at: mouse, body: body, rubbing: rubbing)
             }
         } else if !over {
             hoverSince = nil
@@ -1400,6 +1470,74 @@ final class PetController: NSObject {
             perform(chance(0.5) ? .startle : .doubleTake, t)
         }
     }
+
+    // Petting: what it does depends on where (its head, its belly, a side),
+    // how (the cursor resting, or rubbing), and how long you've kept at it
+    // (gentle at first, bigger the longer it goes on, then the zoomies).
+    // Never the same one twice in a row, and hearts only now and then.
+    private var petStreak = 0
+    private var lastPetAt: Double = -100
+    private func petted(_ t: Double, at mouse: NSPoint, body: NSRect, rubbing: Bool) {
+        petStreak = t - lastPetAt < 9 ? petStreak + 1 : 1
+        lastPetAt = t
+        let side: CGFloat = mouse.x >= body.midX ? 1 : -1
+        let up = (mouse.y - body.minY) / max(1, body.height)
+        let zone = up > 0.6 ? "head" : up < 0.32 ? "belly" : "side"
+        let gentle: [String: [ActKind]] = [
+            "head": [.headPat, .leanIn, .purr, .curlUp, .melt],
+            "belly": [.giggle, .happyKick, .wiggle, .purr],
+            "side": [.nuzzle, .leanIn, .purr, .blushHide, .melt],
+        ]
+        let bigger: [String: [ActKind]] = [
+            "head": [.headPat, .bloom, .leanIn, .sparkleEyes, .floaty, .rainbow, .curlUp, .purr, .melt],
+            "belly": [.tickle, .bellyUp, .happyKick, .giggle, .wiggle, .spin],
+            "side": [.nuzzle, .hug, .highFive, .blushHide, .leanIn, .happyKick, .spin, .sparkleEyes],
+        ]
+        var kinds = (petStreak <= 1 ? gentle : bigger)[zone] ?? [.purr]
+        if rubbing { kinds += zone == "head" ? [.headPat, .giggle] : [.tickle, .giggle, .wiggle] }
+        var kind: ActKind
+        // The zoomies: only after a good long petting, and not again soon.
+        if petStreak >= 6, t - lastZoomies > 45, chance(0.4), walkTo == nil {
+            kind = .zoomies
+            lastZoomies = t
+        } else {
+            let names = kinds.map { "\($0)" }
+            // Each list its own deck, so none comes round again too soon.
+            kind = kinds[names.firstIndex(of: line("petAct-\(zone)-\(petStreak <= 1)-\(rubbing)", names)) ?? 0]
+            if "\(kind)" == lastPetKind { kind = kinds.first { "\($0)" != lastPetKind } ?? kind }
+        }
+        lastPetKind = "\(kind)"
+        perform(kind, t, side: side)
+        switch kind {
+        case .purr: emit(.purr, count: 3, spread: 14, life: 1.3, x: 18 * side, y: -18, vy: 18, delay: 0.45)
+        case .melt: emit(.bubble, count: 4, spread: 24, life: 1.6, y: -10, vy: 26, delay: 0.3)
+        case .giggle: emit(.hehe, count: 2, spread: 20, life: 1.1, y: -8, vy: 28, delay: 0.4)
+        case .wiggle: emit(.note, count: 2, spread: 22, life: 1.4, delay: 0.4)
+        case .blushHide: emit(.sparkle, count: 3, spread: 24, life: 0.8, y: -20, vy: 20, delay: 0.2)
+        case .spin: emit(.star, count: 3, spread: 26, life: 1, y: -6, vy: 30, delay: 0.15)
+        default: break
+        }
+        // Hearts now and then, not every time.
+        if chance(0.2) { emit(.heart, count: Int.random(in: 1...2), spread: 22, life: 1.5, delay: 0.3) }
+        let text: String
+        switch kind {
+        case .tickle, .giggle:
+            text = line("tickle", ["hehehe stop!", "that tickles!!", "not the belly! 😆", "hahaha", "ticklish!!", "eep, hehe"])
+        case .zoomies:
+            text = line("zoomies", ["too much love!! 🏃", "zoomies!!", "can't contain it!", "wheee happy!"])
+        case .bloom, .rainbow, .sparkleEyes, .floaty:
+            text = line("petMagic", ["I'm blooming! 🌸", "so happy I could float", "✨ magic ✨", "best. day. ever.", "look what you did!"])
+        case .headPat, .leanIn, .curlUp, .melt:
+            text = line("petHead", ["mmm, right there", "pat pat 🥰", "so nice…", "more pats pls", "*leans in*", "comfy…", "I'm a good pet"])
+        default:
+            text = line("pet", ["hehe", "💕", "purr~", "more pets pls", "that tickles!", "mmm…", "best day ever", "again! again!",
+                                "*happy noises*", "you're nice", "🥰", "hehehe stop it", "right there!", "so soft…"])
+        }
+        // (Not over the rainbow: the bubble would hide it.)
+        if kind != .rainbow, chance(kind == .zoomies ? 0.8 : 0.35) { say(text, for: 1.5) }
+    }
+    private var lastPetKind = ""
+    private var lastZoomies: Double = -100
 
     // When nobody's doing anything: a trick, a walk, a look at the cursor.
     private func idleTrick(_ t: Double, mouse: NSPoint) {
@@ -1604,17 +1742,15 @@ final class PetController: NSObject {
 
     // Hanging from the cursor by one hand: a pendulum pushed by the cursor's moves.
     private func hang(_ t: Double, _ dt: CGFloat, mouse: NSPoint) {
-        // Its hand reaches the cursor over a third of a second, easing out.
-        grab = min(1, grab + dt / 0.32)
+        // Its hand reaches the cursor over 0.45 s, easing in and out.
+        grab = min(1, grab + dt / 0.45)
         placeHeld(mouse)
-        // A pendulum round the hand: it swings into hanging a little to the
-        // side (under its hand), pushed about by the cursor's moves.
-        // (Angle: clockwise on screen.)
+        // It settles hanging a little to the side (under its hand), and swings
+        // round that as the cursor moves (PetRope). (Angle: clockwise on screen.)
         let rest = CGFloat(Self.hangTilt) * pose.rope
-        let length: CGFloat = 70, g: CGFloat = 1100
-        let a = -(g / length) * sin(ropeTheta - rest) - 2.6 * ropeOmega + (mouseAX / length) * cos(ropeTheta)
-        ropeOmega += a * dt
-        ropeTheta = max(-1.3, min(1.3, ropeTheta + ropeOmega * dt))
+        rope.step(cursor: mouse, dt: dt)
+        ropeOmega = rope.omega
+        ropeTheta = rest + rope.theta
         pose.ropeAngle = ropeTheta
         // Shaking: count the turns of a fast drag.
         let dir: CGFloat = mouseVX > 600 ? 1 : mouseVX < -600 ? -1 : 0
@@ -1656,6 +1792,79 @@ final class PetController: NSObject {
         // As if its display went away: stranded off every screen.
         if command == "offscreen" { window.setFrameOrigin(NSPoint(x: -20000, y: -20000)); screensChanged() }
         if command == "wake" { pausedAt = t - 300; woke() }
+        // "drag:<drag|wiggle|shake|flick|hold>:<file prefix>": a scripted drag with
+        // a stand-in cursor; writes each frame's swing and window spot, and
+        // pictures along the way.
+        // "rest:<head|belly|side>" or "rub:<…>": the stand-in cursor rests (or
+        // rubs) on that part of it for 1.5 s, as petting does.
+        if command.hasPrefix("rest:") || command.hasPrefix("rub:") {
+            let rub = command.hasPrefix("rub:")
+            let zone = command.split(separator: ":").last.map(String.init) ?? "head"
+            let b = bodyRect
+            let y = zone == "head" ? b.minY + b.height * 0.75 : zone == "belly" ? b.minY + b.height * 0.2 : b.midY
+            let x = zone == "side" ? b.minX + b.width * 0.8 : b.midX
+            let start = CACurrentMediaTime()
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+                guard let self else { return timer.invalidate() }
+                let s = CACurrentMediaTime() - start
+                self.debugMouse = NSPoint(x: x + (rub ? 14 * sin(s * 40) : 0), y: y)
+                if s > 1.5 { timer.invalidate(); self.debugMouse = NSPoint(x: x + 400, y: y + 400)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.debugMouse = nil } }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+        }
+        if command.hasPrefix("drag:") {
+            let parts = command.split(separator: ":", maxSplits: 2).map(String.init)
+            guard parts.count == 3 else { return }
+            debugDrag(parts[1], out: parts[2])
+        }
+    }
+
+    private func debugDrag(_ kind: String, out: String) {
+        let f = window.frame
+        let p0 = NSPoint(x: f.midX + 6, y: f.minY + Self.floor + 40)
+        let length: Double = kind == "overchat" ? 4 : kind == "flick" ? 0.3 : kind == "shake" ? 1.6 : kind == "hold" ? 2 : 2.6
+        func at(_ s: Double) -> NSPoint {
+            switch kind {
+            case "drag": return NSPoint(x: p0.x + 300 * min(s, 1), y: p0.y + 60 * min(s, 1))
+            case "wiggle": return NSPoint(x: p0.x + 50 * sin(2 * .pi * 3 * s), y: p0.y + 80)
+            case "shake": return NSPoint(x: p0.x + 80 * sin(2 * .pi * 7 * s), y: p0.y + 80)
+            case "flick": return NSPoint(x: p0.x - 1500 * s, y: p0.y + 700 * s)
+            case "overchat":
+                let c = self.chat.panel.frame
+                let a = min(1, s / 0.8)
+                return NSPoint(x: p0.x + (c.midX - p0.x) * a + 120 * sin(2 * .pi * 0.7 * s), y: p0.y + (c.minY + 120 - p0.y) * a)
+            default: return NSPoint(x: p0.x, y: p0.y + 40 * min(1, s * 3))
+            }
+        }
+        var trace = "t\tdeviation\trope\tx\ty\tlevel\n"
+        let start = CACurrentMediaTime()
+        debugMouse = p0
+        hold()
+        var shots = [0.05, 0.2, 0.45, 1.0, 1.6, 2.2]
+        let timer = Timer(timeInterval: 1.0 / 125, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            let s = CACurrentMediaTime() - start
+            self.debugMouse = at(s)
+            self.dragged()
+            trace += String(format: "%.3f\t%.3f\t%.2f\t%.0f\t%.0f\t%d\n", s, Double(self.ropeTheta - CGFloat(Self.hangTilt) * self.pose.rope), Double(self.pose.rope), self.window.frame.minX, self.window.frame.minY, self.window.level.rawValue)
+            if let shot = shots.first, s >= shot {
+                shots.removeFirst()
+                if let view = self.window.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                    view.cacheDisplay(in: view.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out + String(format: "-%.2f.png", shot)))
+                }
+            }
+            guard s >= length else { return }
+            timer.invalidate()
+            self.dropped()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                self.debugMouse = nil
+                trace += "after: \(self.debugState)\n"
+                try? trace.write(toFile: out + ".tsv", atomically: true, encoding: .utf8)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
     }
     var debugState: String {
         "mood=\(mood) act=\(act.map { "\($0.kind)" } ?? "-") fps=\(Int((1 / max(interval, 0.001)).rounded())) origin=\(window.frame.origin) home=\(home) lift=\(Int(pose.lift)) flip=\(String(format: "%.2f", pose.flip)) gum=\(String(format: "%.2f", pose.gum)) phones=\(String(format: "%.2f", pose.headphones)) bubble=\(brain.bubble?.text ?? "-") particles=\(brain.particles.map { "\($0.kind)" }.joined(separator: ",")) resting=\(resting) mouseStill=\(String(format: "%.1f", CACurrentMediaTime() - mouseMovedAt)) lean.v=\(Int(lean.v)) sprout.v=\(Int(sprout.v)) arms.v=\(Int(armL.v)),\(Int(armR.v)) squash.v=\(String(format: "%.3f", squash.v))"
@@ -1846,7 +2055,8 @@ final class PetController: NSObject {
         pose.prop = prop
         pose.skip = act?.kind == .skipRope && t >= (act?.start ?? 0) ? .pi + 2 * .pi * (t - act!.start - 0.44) / 0.62 : 0
         ease(&pose.wink, act?.kind == .wink && t >= act!.start ? bell((t - act!.start) / act!.duration) * 1.6 : 0, 18, dt)
-        ease(&pose.sproutScale, act?.kind == .water && t >= act!.start ? 1 + 0.45 * bell(max(0, (t - act!.start) / act!.duration - 0.35) / 0.65) : 1, 6, dt)
+        ease(&pose.sproutScale, act?.kind == .water && t >= act!.start ? 1 + 0.45 * bell(max(0, (t - act!.start) / act!.duration - 0.35) / 0.65)
+             : act?.kind == .bloom && t >= act!.start ? 1 + 0.35 * bell((t - act!.start) / act!.duration) : 1, 6, dt)
         // A backflip: one turn over while it's in the air, by how far through the jump it is.
         if let a = act, a.kind == .backflip, t >= a.start, pose.lift > 0, launchV > 0 {
             let q = min(1, max(0, (launchV - liftV) / (2 * launchV)))
@@ -2022,7 +2232,9 @@ final class PetController: NSObject {
         case .purr:
             T.lid = min(T.lid, 0.12); T.joy = max(T.joy, 0.5); T.lean += s * 9 * e; T.smile = 0.8; T.blush = 1; T.squash += 0.05 * e
         case .melt:
-            T.squash += 0.3 * e; T.joy = 1; T.smile = 0.9; T.blush = 0.9; T.armL = -10; T.armR = -10
+            // Melting with happiness: a soft sag and a slow sway, not squashed flat.
+            T.squash += 0.13 * e; T.joy = 1; T.smile = 0.9; T.blush = 0.9; T.armL = -10; T.armR = -10
+            T.lean += CGFloat(sin(t * 2.6)) * 4 * e
         case .shrug:
             T.armL = max(T.armL, 110 * e); T.armR = max(T.armR, 110 * e); T.browShow = max(T.browShow, e); T.brow = -0.3
             T.smile = -0.1; T.lean += s * 4 * e; T.lookY = 0.2
@@ -2252,11 +2464,80 @@ final class PetController: NSObject {
             if p > 0.8 { T.lean += CGFloat(sin(t * 60)) * 2.5 * CGFloat((p - 0.8) / 0.2); T.lid = min(T.lid, 0.8) }
         case .drained:
             // Out of energy: it sags and droops.
-            T.squash += 0.22 * e; T.lid = min(T.lid, 0.35); T.smile = -0.3; T.armL = -10; T.armR = -10
+            T.squash += 0.16 * e; T.lid = min(T.lid, 0.35); T.smile = -0.3; T.armL = -10; T.armR = -10
             T.lookY = -0.5; T.sprout = -30 * e; T.browShow = max(T.browShow, 0.6 * e); T.brow = -0.6
         case .confused:
             arm(165 + CGFloat(sin(t * 22)) * 8 * e); T.lookX = CGFloat(sin(t * 2.5)) * 0.8; T.lookY = 0.3
             T.browShow = max(T.browShow, 0.8 * e); T.brow = -0.4; T.smile = -0.1
+        case .headPat:
+            // Squished a little with each stroke, eyes shut in bliss, its top boinging.
+            let stroke = CGFloat(abs(sin(t * 7)))
+            T.squash += 0.07 * stroke * e; T.joy = 0; T.lid = 0.1; T.smile = 0.9; T.blush = 1; T.lookY = -0.3
+            T.sprout += CGFloat(sin(t * 7)) * 10 * e
+        case .bloom:
+            // Its top grows (sproutScale, in animate) as flowers drift up; starry-eyed.
+            T.joy = 0; T.awe = max(T.awe, 0.6 * e); T.wide = max(T.wide, 0.4 * e); T.smile = 0.95; T.blush = 0.9
+            T.armL = max(T.armL, 70 * e); T.armR = max(T.armR, 70 * e); T.lookY = 0.6
+        case .leanIn:
+            // Leans into your hand, stretching up toward it, eyes closed.
+            T.lean += s * 12 * e; T.squash -= 0.06 * e; T.float = max(T.float, 3 * e)
+            T.joy = 0; T.lid = 0; T.smile = 0.8; T.blush = 1; T.armL = 20; T.armR = 20
+        case .nuzzle:
+            // Rubs its cheek against your hand, back and forth.
+            T.lean += s * (7 + CGFloat(sin(t * 9)) * 6) * e; T.joy = 0; T.lid = min(T.lid, 0.25)
+            T.smile = 0.85; T.blush = 1; T.lookX = s * 0.6
+            arm(60 * e)
+        case .tickle:
+            // Ticklish: shaking with laughter, feet kicking, arms flailing.
+            T.joy = 1; T.smile = 1; T.mouth = max(T.mouth, 0.45 + 0.1 * CGFloat(sin(t * 20))); T.blush = 1
+            T.lean += CGFloat(sin(t * 34)) * 6 * e; T.squash += CGFloat(abs(sin(t * 22))) * 0.05 * e
+            T.footL = max(T.footL, CGFloat(abs(sin(t * 16))) * 6 * e); T.footR = max(T.footR, CGFloat(abs(cos(t * 16))) * 6 * e)
+            T.armL = max(T.armL, 70 + CGFloat(sin(t * 18)) * 40 * e); T.armR = max(T.armR, 70 - CGFloat(sin(t * 18)) * 40 * e)
+            if p > 0.2, p < 0.8, chance(Double(dt) * 2) { emit(.hehe, spread: 28, life: 1, x: 0, y: -10, vy: 30, delay: 0) }
+        case .bellyUp:
+            // Rolls onto its back, feet kicking in the air, then back up.
+            let roll = p < 0.2 ? CGFloat(p / 0.2) : p < 0.78 ? 1 : CGFloat(1 - (p - 0.78) / 0.22)
+            T.lean = s * 78 * roll; T.joy = 1; T.smile = 1; T.mouth = max(T.mouth, 0.4); T.blush = 1
+            T.footL = max(T.footL, CGFloat(abs(sin(t * 10))) * 7 * roll); T.footR = max(T.footR, CGFloat(abs(cos(t * 10))) * 7 * roll)
+            T.armL = max(T.armL, 110 + CGFloat(sin(t * 8)) * 20 * roll); T.armR = max(T.armR, 110 - CGFloat(sin(t * 8)) * 20 * roll)
+            if fire(1, p > 0.18) { squash.v += 6 }
+        case .happyKick:
+            // One foot thumping away, like a happy dog's.
+            let k = CGFloat(abs(sin(t * 18))) * 9 * e
+            if s > 0 { T.footR = max(T.footR, k) } else { T.footL = max(T.footL, k) }
+            T.lean -= s * 5 * e; T.joy = 1; T.smile = 1; T.mouth = max(T.mouth, 0.3); T.lookY = 0.4
+        case .hug:
+            // Arms round your hand, squeezing.
+            let squeeze = CGFloat(sin(t * 6)) * 12
+            T.armL = max(T.armL, (95 + squeeze) * e); T.armR = max(T.armR, (95 + squeeze) * e)
+            T.squash -= 0.04 * e; T.joy = 0; T.lid = 0; T.smile = 0.9; T.blush = 1; T.lean += s * 5 * e
+        case .highFive:
+            // A paw up toward your hand, and slap!
+            arm(150 * e); T.lean += s * 6 * e; T.wide = max(T.wide, 0.5 * e); T.smile = 1; T.lookX = s * 0.6; T.lookY = 0.6
+            if fire(1, p > 0.38) {
+                squash.v += 6
+                emit(.sparkle, count: 6, spread: 10, life: 0.6, x: 34 * s, y: 26, vx: 30 * s, vy: 50, delay: 0)
+                say(line("highfive", ["high five! ✋", "up top!", "yeah!!", "nice one!"]), for: 1.2)
+            }
+            if p > 0.38 { T.joy = max(T.joy, e) }
+        case .sparkleEyes:
+            T.joy = 0; T.awe = 1; T.wide = 1; T.smile = 0.9; T.mouth = max(T.mouth, 0.35); T.blush = 0.9
+            T.armL = max(T.armL, 100 * e); T.armR = max(T.armR, 100 * e)
+        case .floaty:
+            // So happy it floats, eyes half shut, petals drifting down.
+            T.float = max(T.float, 14 * e); T.joy = 0; T.lid = min(T.lid, 0.25); T.smile = 0.8; T.blush = 0.9
+            T.armL = max(T.armL, 40 * e); T.armR = max(T.armR, 40 * e); T.lean += CGFloat(sin(t * 2)) * 5 * e
+        case .rainbow:
+            // A little rainbow over its head; it looks up, delighted.
+            prop = PetProp(kind: .rainbow, x: 0, y: Self.bodyH + 18, phase: CGFloat(min(1, p / 0.25)) * CGFloat(min(1, (1 - p) / 0.2)))
+            T.joy = 0; T.awe = max(T.awe, 0.7 * e); T.wide = max(T.wide, 0.5); T.lookY = 1; T.smile = 0.95
+            T.armL = max(T.armL, 60 * e); T.armR = max(T.armR, 60 * e)
+        case .curlUp:
+            // Snuggled down, arms tucked in: comfy.
+            T.squash += 0.08 * e; T.armL = -12; T.armR = -12; T.joy = 1; T.smile = 0.7; T.blush = 0.9; T.lookY = -0.3
+            T.lean += CGFloat(sin(t * 1.6)) * 3 * e
+        case .zoomies:
+            T.joy = 1; T.smile = 1; T.mouth = max(T.mouth, 0.5); T.armL = max(T.armL, 120); T.armR = max(T.armR, 120)
         case .lostSignal:
             // Arms up like an antenna, turning about for a signal.
             let sweep = CGFloat(sin(t * 3.4))
@@ -2959,6 +3240,19 @@ struct PetPropView: View {
                 Capsule().fill(.white.opacity(0.7)).frame(width: 2, height: 9)
             }
             .rotationEffect(.degrees(Double(prop.angle)))
+        case .rainbow:
+            // A small rainbow, its bands drawn in as phase goes 0 → 1 (and out again).
+            ZStack {
+                ForEach(0..<5, id: \.self) { i in
+                    Circle()
+                        .trim(from: 0.5, to: 0.5 + 0.5 * Double(prop.phase))
+                        .stroke([Color.red, .orange, .yellow, .green, .blue][i].opacity(0.75), style: StrokeStyle(lineWidth: 3.2, lineCap: .round))
+                        .frame(width: 70 - CGFloat(i) * 7, height: 70 - CGFloat(i) * 7)
+                }
+            }
+            .frame(width: 70, height: 35, alignment: .top)
+            .clipped()
+            .opacity(Double(min(1, prop.phase * 2)))
         case .cookie:
             // Bitten on the side toward the mouth, a bite each third (phase 1: gone).
             let bites = min(3, Int(prop.phase * 3 + 0.01))
@@ -3028,8 +3322,8 @@ struct PetParticleView: View {
         let k = age / particle.life
         if k >= 0, k <= 1 {
             let fadeIn = min(1, k * 7), fadeOut = 1 - pow(k, 2.2)
-            let pop = [.sparkle, .bang, .star, .battery, .key, .noSignal].contains(particle.kind) ? 0.6 + 0.6 * bell(min(1, k * 2)) : 1
-            let wobble = particle.kind == .heart || particle.kind == .note || particle.kind == .z || particle.kind == .question || particle.kind == .snowflake
+            let pop = [.sparkle, .bang, .star, .battery, .key, .noSignal, .flower, .bigHeart].contains(particle.kind) ? 0.6 + 0.6 * bell(min(1, k * 2)) : 1
+            let wobble = [.heart, .note, .z, .question, .snowflake, .petal, .bubble, .tilde, .purr].contains(particle.kind)
                 ? CGFloat(sin(age * 5 + Double(particle.id))) * 5 : 0
             let gravity: CGFloat = particle.kind == .tear || particle.kind == .sweat ? -60 * CGFloat(age * age) : 0
             symbol(k)
@@ -3074,6 +3368,28 @@ struct PetParticleView: View {
                 .rotationEffect(.degrees(-30 + sin(k * 12) * 15))
         case .noSignal:
             Image(systemName: "wifi.slash").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color(red: 0.5, green: 0.55, blue: 0.7))
+        case .flower:
+            Image(systemName: "camera.macro").font(.system(size: 12, weight: .semibold))
+                .foregroundStyle([Color(red: 1, green: 0.55, blue: 0.72), Color(red: 1, green: 0.75, blue: 0.3), Color(red: 0.7, green: 0.55, blue: 1)][particle.id % 3])
+                .rotationEffect(.degrees(k * 90))
+        case .petal:
+            Ellipse().fill(Color(red: 1, green: 0.72, blue: 0.8)).frame(width: 7, height: 4)
+                .rotationEffect(.degrees(Double(particle.id * 47) + k * 300))
+        case .bubble:
+            Circle().stroke(Color(red: 0.6, green: 0.8, blue: 1).opacity(0.8), lineWidth: 1)
+                .background(Circle().fill(Color(red: 0.8, green: 0.9, blue: 1).opacity(0.25)))
+                .overlay(Circle().fill(.white.opacity(0.8)).frame(width: 2.5, height: 2.5).offset(x: -2, y: -2))
+                .frame(width: 8 + CGFloat(particle.id % 3) * 3, height: 8 + CGFloat(particle.id % 3) * 3)
+        case .tilde:
+            Text("~").font(.system(size: 16, weight: .heavy, design: .rounded)).foregroundStyle(Color(red: 1, green: 0.5, blue: 0.65))
+        case .purr:
+            Text("prr").font(.system(size: 10, weight: .bold, design: .rounded)).foregroundStyle(Color(red: 0.6, green: 0.45, blue: 0.75))
+        case .hehe:
+            Text(["hehe", "haha", "hihi"][particle.id % 3]).font(.system(size: 10, weight: .heavy, design: .rounded))
+                .foregroundStyle(Color(red: 1, green: 0.55, blue: 0.25))
+        case .bigHeart:
+            Image(systemName: "heart.fill").font(.system(size: 22)).foregroundStyle(Color(red: 1, green: 0.36, blue: 0.52))
+                .scaleEffect(1 + 0.12 * sin(k * 18))
         }
     }
 }
@@ -3166,7 +3482,13 @@ enum PetRender {
             ("vibe", with { $0.headphones = 1; $0.lid = 0.4; $0.smile = 0.85; $0.lean = 6; $0.sprout = 8 }),
             ("snack", with { $0.prop = PetProp(kind: .cookie, x: 13, y: 24, phase: 1.0 / 3); $0.armL = 75; $0.armR = 75; $0.mouth = 0.2; $0.smile = 0.7; $0.lid = 0.7; $0.lookX = 0.3; $0.lookY = -0.3 }),
             ("snow", with { $0.lookY = 1; $0.tongue = 1; $0.mouth = 0.2; $0.wide = 0.4; $0.smile = 0.8 }),
-            ("drained", with { $0.squash = 0.22; $0.lid = 0.35; $0.smile = -0.3; $0.armL = -10; $0.armR = -10; $0.lookY = -0.5; $0.sprout = -30; $0.browShow = 0.6; $0.brow = -0.6 }),
+            ("drained", with { $0.squash = 0.16; $0.lid = 0.35; $0.smile = -0.3; $0.armL = -10; $0.armR = -10; $0.lookY = -0.5; $0.sprout = -30; $0.browShow = 0.6; $0.brow = -0.6 }),
+            ("bellyUp", with { $0.lean = 78; $0.joy = 1; $0.smile = 1; $0.mouth = 0.4; $0.blush = 1; $0.footL = 6; $0.footR = 3; $0.armL = 120; $0.armR = 100 }),
+            ("hug", with { $0.armL = 100; $0.armR = 100; $0.squash = -0.04; $0.lid = 0; $0.smile = 0.9; $0.blush = 1 }),
+            ("leanIn", with { $0.lean = 12; $0.squash = -0.06; $0.lid = 0; $0.smile = 0.8; $0.blush = 1; $0.armL = 20; $0.armR = 20 }),
+            ("rainbow", with { $0.prop = PetProp(kind: .rainbow, x: 0, y: PetController.bodyH + 18, phase: 1); $0.awe = 0.7; $0.wide = 0.5; $0.lookY = 1; $0.smile = 0.95 }),
+            ("highFive", with { $0.armR = 150; $0.lean = 6; $0.joy = 1; $0.smile = 1; $0.lookX = 0.6; $0.lookY = 0.6 }),
+            ("bloom", with { $0.sproutScale = 1.35; $0.awe = 0.6; $0.wide = 0.4; $0.smile = 0.95; $0.blush = 0.9; $0.armL = 70; $0.armR = 70; $0.lookY = 0.6 }),
             ("lostSignal", with { $0.armL = 150; $0.armR = 150; $0.lean = 8; $0.lookY = 0.8; $0.lookX = 0.6; $0.browShow = 0.7; $0.brow = -0.5; $0.smile = -0.2; $0.sprout = 14 }),
         ]
         for (name, pose) in poses {
