@@ -1,5 +1,6 @@
 import AppKit
 import ServiceManagement
+import SwiftUI
 
 // Only with `--debug-hooks` at launch: lets a script drive the window and
 // save a picture of it, for testing layout without Screen Recording access.
@@ -32,6 +33,41 @@ enum DebugHooks {
             case "edit-last": model.editLast()
             case "fork-last": if let m = model.chat.messages.last { model.fork(at: m.id) }
             case "snap": snapshot(delegate.panel.panel, to: arg)
+            // The pet: "pet:act:<kind>" | "pet:screens" | "pet:wake"; its state; a picture of it.
+            case "pet": delegate.pet?.debug(arg)
+            case "pet-state": try? (delegate.pet?.debugState ?? "no pet").write(toFile: arg, atomically: true, encoding: .utf8)
+            case "pet-snap": if let w = delegate.pet?.window { snapshot(w, to: arg) }
+            case "pet-talk": PetTalk.current = PetTalk(rawValue: arg) ?? .normal
+            // Customize: the sheet in an invisible window, pictured ("snap-customize:<png>"),
+            // and a pet made the way it saves one, saved, checked and picked ("customize-save:<report>").
+            case "snap-customize":
+                let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 480), styleMask: [.titled], backing: .buffered, defer: false)
+                w.alphaValue = 0
+                w.ignoresMouseEvents = true
+                w.isReleasedWhenClosed = false
+                w.appearance = NSAppearance(named: .aqua)
+                w.contentViewController = NSHostingController(rootView: PetCustomizeSheet(from: PetLook.selected).background(Color(nsColor: .windowBackgroundColor)))
+                w.orderFrontRegardless()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { snapshot(w, to: arg); w.close() }
+            case "customize-save":
+                let file = PetCustomizeSheet.makeFile(base: PetLook.file(PetLook.selected), name: "Test Mint", colors: PetLook.defaultColors,
+                                                      body: NSColor(srgbRed: 0.56, green: 0.87, blue: 0.75, alpha: 1), top: .white,
+                                                      eyes: NSColor(srgbRed: 0.1, green: 0.2, blue: 0.3, alpha: 1), cheekColor: .systemPink,
+                                                      width: 1.1, height: 0.9, belly: false, shine: true, topKind: "catEars", eyeStyle: "big",
+                                                      cheeks: true, activity: 2)
+                let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                var report = ""
+                switch PetLook.save(try! enc.encode(file), over: PetLook.selected.isEmpty ? nil : PetLook.selected) {
+                case .success(let id):
+                    PetLook.selected = id
+                    let l = PetLook.current
+                    report = "saved=\(id) name=\(l.name) top=\(l.top) eyes=\(l.eyes) width=\(l.width) activity=\(l.activity) belly=\(l.belly) colors=\(l.colors.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ",")) lines=\(l.lines.count) library=\(PetLook.library().map(\.name))"
+                case .failure(let e): report = "failed: \(e.problems)"
+                }
+                try? report.write(toFile: arg, atomically: true, encoding: .utf8)
+            // An approval waiting (or none): "on" | "off".
+            case "fake-approval":
+                model.approval = arg == "on" ? Approval(kind: .edit, title: "Edit notes.txt", detail: "~/notes.txt", respond: { _ in }) : nil
             case "bench-mem":
                 var r: [String: Any] = [:]
                 r["footprintMB"] = Bench.footprintMB()
@@ -275,6 +311,23 @@ enum DebugHooks {
                 \binom{6}{4}=\frac{6!}{4!\,2!}=\dfrac{6\cdot5}{2\cdot1}=\boxed{15}.
                 \]
                 """#, chunk: 6, every: 0.016, likeSend: true) {}
+            // A failed answer, through the real error path: "usage", "signin",
+            // "missing", "offline", "stopped" or anything else (a plain error).
+            case "fake-error":
+                let kind: RunError.Kind = switch arg {
+                case "usage": .usageLimit
+                case "signin": .notLoggedIn
+                case "missing": .notInstalled
+                case "stopped": .cancelled
+                default: .other
+                }
+                let message = switch arg {
+                case "offline": "API Error: getaddrinfo ENOTFOUND api.anthropic.com"
+                case "missing": "Claude Code CLI not found. Install it, or set its path in Settings."
+                case "stopped": "Stopped."
+                default: "Something went wrong (test)."
+                }
+                model.simulateAnswer("", chunk: 1, every: 0.6, likeSend: true, error: RunError(kind: kind, message: message)) {}
             case "fake-answer": model.simulateAnswer("Here is a short **fake** answer, streamed in.", chunk: 4, every: Double(arg) ?? 3) {}
             // Like sending a question: a long answer streams in over a few seconds.
             case "fake-send": model.simulateAnswer(Bench.answer(3) + "\n\n" + Bench.answer(5), chunk: 6, every: 0.04, likeSend: true) {}

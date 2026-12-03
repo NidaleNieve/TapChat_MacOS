@@ -149,6 +149,8 @@ final class ChatModel {
     @ObservationIgnored var onLayoutChange: (() -> Void)?
     @ObservationIgnored var onHide: (() -> Void)?
     @ObservationIgnored var openSettings: (() -> Void)?
+    // Setup (sign in, install a tool): from an answer that failed for want of it.
+    @ObservationIgnored var openSetup: (() -> Void)?
     @ObservationIgnored var onDropped: (() -> Void)?
     @ObservationIgnored private var bannerClear: DispatchWorkItem?
     @ObservationIgnored private var handle: RunHandle?
@@ -1307,7 +1309,8 @@ final class ChatModel {
             return p == .claude ? "Claude Code isn't signed in. In Terminal run `claude`, then `/login`.\n\n\(e.message)"
                 : "Codex isn't signed in. In Terminal run `codex login`.\n\n\(e.message)"
         case .usageLimit: return "\(p.name) usage limit reached.\n\n\(e.message)"
-        case .other: return e.message
+        // Most often the network: say so, above the tool's own words.
+        case .other: return AnswerProblem.looksOffline(e.message) ? AnswerProblem.offlineHint + "\n\n" + e.message : e.message
         }
     }
 
@@ -1615,7 +1618,7 @@ final class ChatModel {
     // An answer streamed by a timer instead of a CLI (DebugHooks / Bench only):
     // the same reveal, rendering and saving path as a real answer.
     // `likeSend`: the question goes in the way send() puts it (animated).
-    func simulateAnswer(_ full: String, chunk: Int, every: TimeInterval, likeSend: Bool = false, done: @escaping () -> Void) {
+    func simulateAnswer(_ full: String, chunk: Int, every: TimeInterval, likeSend: Bool = false, error: RunError? = nil, done: @escaping () -> Void) {
         if likeSend {
             if chat.title.isEmpty { chat.title = "Fake question" }
             withAnimation(.spring(duration: 0.38, bounce: 0.1)) {
@@ -1638,7 +1641,7 @@ final class ChatModel {
             self.latestText = String(chars[0..<sent])
             guard sent >= chars.count else { return }
             t.invalidate()
-            self.finish(answer.id, self.model, RunResult(text: full, error: nil, durationMs: 0), fellBack: true)
+            self.finish(answer.id, self.model, RunResult(text: full, error: error, durationMs: 0), fellBack: true)
             Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { t2 in
                 if self.revealId == nil { t2.invalidate(); done() }
             }

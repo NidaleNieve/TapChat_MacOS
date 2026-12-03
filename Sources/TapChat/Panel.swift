@@ -251,7 +251,11 @@ final class PanelController: NSObject, NSWindowDelegate {
         updatePassThrough()
     }
 
-    private var visible: NSRect { (panel.screen ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame }
+    // (No screen at all happens for a moment while displays reconnect: a
+    // usual size then, rather than a crash.)
+    private var visible: NSRect {
+        (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 875)
+    }
 
     // The defaults, until resized or moved: as a share of the screen's
     // usable area (on a 1512 × 949 pt one: 445 pt wide, 785 pt tall when

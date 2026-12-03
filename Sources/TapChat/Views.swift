@@ -2319,6 +2319,17 @@ struct MessageRow: View {
             }
             if let error = message.error, !revealing {
                 MarkdownView(text: error).foregroundStyle(.red.opacity(0.85))
+                // A failed answer: what fixes it, right there (not only on hover).
+                let problem = AnswerProblem(error)
+                if problem != .stopped, !running, !model.isRunning {
+                    HStack(spacing: 6) {
+                        if problem.setupFixes, let setup = model.openSetup {
+                            ErrorActionButton(title: problem == .signedOut ? "Sign In…" : "Set Up…", symbol: "person.crop.circle.badge.checkmark",
+                                              help: "Open setup to fix this", action: setup)
+                        }
+                        ErrorActionButton(title: "Try Again", symbol: "arrow.clockwise", help: "Ask for this answer again") { model.retry(message.id) }
+                    }
+                }
             }
             if !revealing {
                 // Built only while the pointer is over the message, or for a
@@ -2354,6 +2365,29 @@ struct MessageRow: View {
     private func copy(_ s: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(s, forType: .string)
+    }
+}
+
+// A small capsule button under a failed answer (Try Again, Sign In…).
+struct ErrorActionButton: View {
+    let title: String
+    let symbol: String
+    let help: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol)
+                .font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .background(Capsule().fill(Color.primary.opacity(hovering ? 0.12 : 0.07)))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .help(help)
+        .onHover { hovering = $0 }
     }
 }
 

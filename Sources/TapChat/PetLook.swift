@@ -102,6 +102,13 @@ struct PetLook: Equatable {
         ("bless", "after sneezing"), ("prop", "spinning its top like a propeller"), ("tap", "tapping its foot"), ("hic", "hiccups"),
         ("juggle", "juggling"), ("pushups", "doing push-ups"), ("brr", "shivering"), ("sprout", "patting what's on its head"),
         ("melt", "melting with happiness"), ("chase", "walking after the cursor"), ("trip", "tripping"), ("tripok", "getting up after tripping"),
+        ("flip", "doing a backflip"), ("jacks", "doing jumping jacks"), ("kiss", "blowing a kiss"), ("peekaboo", "playing peekaboo"),
+        ("gum", "chewing bubble gum (\"pop\" is said when the bubble pops)"), ("vibe", "listening to music on headphones"),
+        ("snack", "eating a cookie"), ("snow", "snow falling (winter only)"),
+        ("limit", "an answer failed: the usage limit is reached"), ("signin", "an answer failed: not signed in"),
+        ("missing", "an answer failed: the Claude or Codex tool isn't installed"), ("offline", "an answer failed: no internet connection"),
+        ("approval", "the answer is waiting for the user to approve something"), ("longwait", "an answer is taking a long time"),
+        ("wakeup", "the Mac woke up (or was unlocked) after a while"), ("moved", "its screen was disconnected, so it moved to another"),
     ]
 
     var palette: PetColors { PetColors(self) }
@@ -150,6 +157,35 @@ struct PetLook: Equatable {
             return .failure(PetImportError(problems: ["It couldn't be saved: \(error.localizedDescription)"]))
         }
         return .success(name)
+    }
+
+    // Saves a pet made in Customize: over the one it was made from (`id`),
+    // or as a new one. Its id, or what's wrong with it.
+    static func save(_ data: Data, over id: String?) -> Result<String, PetImportError> {
+        let result = check(data)
+        guard let look = result.look else { return .failure(PetImportError(problems: result.problems)) }
+        var name = id ?? ""
+        if name.isEmpty {
+            let base = look.name.lowercased().map { $0.isLetter || $0.isNumber ? String($0) : "-" }.joined()
+            name = (base.isEmpty ? "pet" : base) + ".json"
+            var n = 2
+            while FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) {
+                name = "\(base)-\(n).json"; n += 1
+            }
+        }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try data.write(to: folder.appendingPathComponent(name), options: .atomic)
+        } catch {
+            return .failure(PetImportError(problems: ["It couldn't be saved: \(error.localizedDescription)"]))
+        }
+        return .success(name)
+    }
+
+    // The file a pet in the library was made from (to edit it, keeping its lines).
+    static func file(_ id: String) -> PetFile? {
+        guard !id.isEmpty, let data = try? Data(contentsOf: folder.appendingPathComponent(id)) else { return nil }
+        return try? JSONDecoder().decode(PetFile.self, from: data)
     }
 
     static func remove(_ id: String) {
@@ -304,6 +340,33 @@ struct PetLook: Equatable {
 }
 
 struct PetImportError: Error { let problems: [String] }
+
+// How much the pet talks (Settings → Pet → Talk): the least time between two
+// of its optional remarks. Off: no speech bubbles at all.
+enum PetTalk: String, CaseIterable {
+    case more, normal, less, off
+
+    static var current: PetTalk {
+        get { UserDefaults.standard.string(forKey: "petTalk").flatMap(PetTalk.init) ?? .normal }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "petTalk") }
+    }
+    var gap: Double {
+        switch self {
+        case .more: 4
+        case .normal: 9
+        case .less: 30
+        case .off: .infinity
+        }
+    }
+    var title: String {
+        switch self {
+        case .more: "More"
+        case .normal: "Normal"
+        case .less: "Less"
+        case .off: "Off"
+        }
+    }
+}
 
 // The look's colors, ready to draw with.
 struct PetColors {

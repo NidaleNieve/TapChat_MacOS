@@ -58,12 +58,15 @@ struct PetPose: Equatable {
     var butterfly: CGPoint?      // from the body's bottom centre, y up
     var soap: CGFloat = 0        // a soap bubble's size, 0 when none
     var soapRise: CGFloat = 0
+    var flip: CGFloat = 0        // a somersault round its middle (radians)
+    var gum: CGFloat = 0         // a bubble-gum bubble's size, 0 when none
+    var headphones: CGFloat = 0  // 0 off … 1 on
 }
 
 // A thing in an idle scene, from the body's bottom centre (y up). `hand` is
 // where a string starts (balloon, yo-yo); `angle` in degrees; `phase` 0…1.
 struct PetProp: Equatable {
-    enum Kind { case plane, ball, book, cloud, balloon, cup, yoyo, can }
+    enum Kind { case plane, ball, book, cloud, balloon, cup, yoyo, can, cookie }
     var kind: Kind
     var x: CGFloat, y: CGFloat
     var angle: CGFloat = 0
@@ -72,7 +75,7 @@ struct PetProp: Equatable {
 }
 
 struct PetParticle: Identifiable {
-    enum Kind { case heart, note, z, sparkle, sweat, bang, question, dust, tear, star }
+    enum Kind { case heart, note, z, sparkle, sweat, bang, question, dust, tear, star, snowflake, battery, key, noSignal }
     let id: Int
     let kind: Kind
     let born: Double
@@ -126,13 +129,16 @@ private struct PetTargets {
 
 final class PetController: NSObject {
     enum Mood { case idle, listening, thinking, happy, sad, love, sleepy, sleeping, dizzy, held, flying, awe, leaving, away }
-    enum ActKind {
+    enum ActKind: CaseIterable {
         case wiggle, lookAround, hum, stretch, dance, sneeze, yawn, nod, startle, peek, spin, sitKick, checkTime
         case meditate, butterfly, soap, trip, wave, giggle, boop, raspberry, rollEyes, salute, clap, doubleTake
         case purr, melt, shrug, sigh, bigJump, propeller, tapFoot, rubEyes, shadesOn, shadesOff, blushHide, cheer, lookBack, cross
         case hiccup, juggle, pushups, whistle, shiver, sproutPat, flex, readHistory, zoom
         case paperPlane, ball, book, raincloud, balloon, tea, yoyo
         case wink, scratchHead, sideStretch, pebbleKick, tinyBounce, lookUp, perk, showItem, peekIn, water, nap, skipRope
+        case backflip, jumpingJacks, blowKiss, peekaboo, bubblegum, vibe, snack, snow
+        // When an answer fails: out of usage, signed out, offline.
+        case drained, confused, lostSignal
     }
     struct Act { let kind: ActKind; let start: Double; let duration: Double; let side: CGFloat; var fired = 0 }
 
@@ -178,6 +184,7 @@ final class PetController: NSObject {
     private var armL = PetSpring(), armR = PetSpring()
     private var swing = PetSpring()
     private var launches: [(at: Double, v: CGFloat)] = []
+    private var launchV: CGFloat = 0           // the last jump's take-off speed
     private var crouches: [Double] = []
 
     // Walking: the window moves toward walkTo (its origin's x).
@@ -211,6 +218,9 @@ final class PetController: NSObject {
     private var lastAttachments = 0
     private var lastSetting: Double = -100
     private var lastAwe: Double = -100
+    private var wasAsking = false
+    private var runStart: Double?
+    private var saidLong = false
 
     // The cursor.
     private var lastMouse = NSPoint.zero
@@ -300,8 +310,13 @@ final class PetController: NSObject {
             observers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.pause() })
         }
         for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
-            observers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.resume() })
+            observers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.woke() })
         }
+        // A display connected, disconnected or resized: once they've settled,
+        // it makes sure it's still somewhere you can see it.
+        observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self?.screensChanged() }
+        })
         observers.append(NotificationCenter.default.addObserver(forName: PetLook.changed, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.brain.look = PetLook.current
@@ -355,6 +370,48 @@ final class PetController: NSObject {
     private func pause() {
         timer?.invalidate()
         timer = nil
+        pausedAt = CACurrentMediaTime()
+    }
+    private var pausedAt: Double?
+
+    // The screens back on (or the Mac unlocked): after a while away, a stretch.
+    private func woke() {
+        let t = CACurrentMediaTime()
+        let away = pausedAt.map { t - $0 } ?? 0
+        pausedAt = nil
+        resume()
+        guard away > 120, mood == .idle, act == nil, !holding else { return }
+        perform(chance(0.5) ? .stretch : .rubEyes, t + 0.6)
+        say(line("wakeup", ["oh, hi again!", "*stretches* ☀️", "did I miss anything?", "welcome back!", "I kept your spot warm"]), for: 2, at: t + 1)
+    }
+
+    // Displays changed: off every screen (its display went away), it drops in
+    // again at its usual start; on a screen that changed size, kept inside it.
+    // (Not while it's away, leaving, held, flying or out on purpose.)
+    private func screensChanged() {
+        guard !NSScreen.screens.isEmpty else { return }
+        func visible(_ o: NSPoint) -> Bool {
+            let body = NSPoint(x: o.x + Self.size.width / 2, y: o.y + Self.floor + 30)
+            return NSScreen.screens.contains { $0.frame.insetBy(dx: -10, dy: -10).contains(body) }
+        }
+        let start = edges(for: NSScreen.main ?? NSScreen.screens.first).map { NSPoint(x: $0.right - 20, y: $0.bottom) }
+        if !visible(home), let start { home = start }
+        guard mood != .away, mood != .leaving, !holding, flyTo == nil, outing == nil else { return }
+        let o = window.frame.origin
+        if !visible(o) {
+            walkTo = nil
+            act = nil
+            window.setFrameOrigin(home)
+            pose.lift = 170
+            liftV = -40
+            if mood != .sleeping { setMood(.idle) }
+            say(line("moved", ["whoa, where am I?", "new screen? cool!", "*lands* hi again!", "the floor moved!"]), for: 2, at: CACurrentMediaTime() + 0.5)
+        } else if let e = edges(for: screen) {
+            func inside(_ p: NSPoint) -> NSPoint { NSPoint(x: min(max(p.x, e.left), e.right), y: min(max(p.y, e.bottom), e.top)) }
+            if visible(home) { home = inside(home) }
+            let c = inside(o)
+            if hypot(c.x - o.x, c.y - o.y) > 1 { walkTo = nil; window.setFrameOrigin(c) }
+        }
     }
 
     private func resume() {
@@ -383,20 +440,21 @@ final class PetController: NSObject {
             let body = NSPoint(x: p.x + Self.size.width / 2, y: p.y + Self.floor + 30)
             if NSScreen.screens.contains(where: { $0.frame.insetBy(dx: -10, dy: -10).contains(body) }) { return p }
         }
-        return edges(for: NSScreen.main ?? NSScreen.screens[0]).map { NSPoint(x: $0.right - 20, y: $0.bottom) } ?? .zero
+        return edges(for: NSScreen.main ?? NSScreen.screens.first).map { NSPoint(x: $0.right - 20, y: $0.bottom) } ?? .zero
     }
 
     // Window origins that put the body against each edge of a screen.
-    private func edges(for screen: NSScreen) -> (left: CGFloat, right: CGFloat, bottom: CGFloat, top: CGFloat)? {
-        let v = screen.visibleFrame
+    private func edges(for screen: NSScreen?) -> (left: CGFloat, right: CGFloat, bottom: CGFloat, top: CGFloat)? {
+        guard let v = screen?.visibleFrame else { return nil }
         let side = (Self.size.width - Self.bodyW) / 2
         return (v.minX - side + 6, v.maxX - Self.size.width + side - 6,
                 v.minY - Self.floor + 6, v.maxY - Self.floor - Self.bodyH - 30)
     }
 
-    private var screen: NSScreen {
+    // nil only for a moment while displays reconnect (no screen at all).
+    private var screen: NSScreen? {
         let c = NSPoint(x: window.frame.midX, y: window.frame.minY + Self.floor + 30)
-        return NSScreen.screens.first { $0.frame.contains(c) } ?? window.screen ?? NSScreen.main ?? NSScreen.screens[0]
+        return NSScreen.screens.first { $0.frame.contains(c) } ?? window.screen ?? NSScreen.main ?? NSScreen.screens.first
     }
 
     // The body on screen (for clicks and petting).
@@ -434,7 +492,8 @@ final class PetController: NSObject {
     private var lastSpoke: Double = -100
     private func say(_ text: String, for seconds: Double = 2.4, at time: Double? = nil, must: Bool = false) {
         let now = CACurrentMediaTime()
-        guard must || now - lastSpoke > 9 else { return }
+        let talk = PetTalk.current
+        guard talk != .off, must || now - lastSpoke > talk.gap else { return }
         lastSpoke = now
         let start = time ?? now
         let delay = max(0, start - CACurrentMediaTime())
@@ -542,11 +601,23 @@ final class PetController: NSObject {
         case .water: 4.6
         case .nap: 7.0
         case .skipRope: 5.0
+        case .backflip: 1.2
+        case .jumpingJacks: 2.7
+        case .blowKiss: 1.7
+        case .peekaboo: 2.2
+        case .bubblegum: 4.4
+        case .vibe: 5.2
+        case .snack: 4.2
+        case .snow: 6.5
+        case .drained: 3.4
+        case .confused: 2.6
+        case .lostSignal: 3.0
         }
     }
 
     private func perform(_ kind: ActKind, _ t: Double = CACurrentMediaTime(), side: CGFloat? = nil) {
         act = Act(kind: kind, start: t, duration: duration(kind), side: side ?? (Bool.random() ? 1 : -1))
+        let sd = act?.side ?? 1
         switch kind {
         case .hum:
             emit(.note, count: 3, spread: 14, life: 1.8, x: 18, vy: 30, delay: 0.7)
@@ -602,6 +673,33 @@ final class PetController: NSObject {
         case .water: if chance(0.3) { say(line("water", ["gotta stay hydrated 🌱", "grow, little leaf!", "*splish*"]), for: 1.6, at: t + 1) }
         case .nap: if chance(0.3) { say(line("nap", ["just a quick nap…", "5 minutes… zzz", "*nods off*"]), for: 1.6) }
         case .skipRope: for i in 0..<7 { hop(1, at: t + 0.22 + Double(i) * 0.62, height: 210) }
+        case .backflip:
+            hop(1, at: t + 0.12, height: 440)
+            if chance(0.4) { say(line("flip", ["watch this!", "backflip! 🤸", "ta-da! ✨", "nailed it"]), for: 1.4, at: t + 0.85) }
+        case .jumpingJacks:
+            for i in 0..<4 { hop(1, at: t + 0.1 + Double(i) * 0.62, height: 160) }
+            if chance(0.3) { say(line("jacks", ["1, 2, 3, 4!", "cardio time 💪", "jumping jacks!", "feel the burn"]), for: 1.6) }
+        case .blowKiss:
+            emit(.heart, count: 1, spread: 2, life: 1.4, x: 12 * sd, y: -40, vx: 75 * sd, vy: 24, delay: 0.8)
+            if chance(0.3) { say(line("kiss", ["mwah! 💋", "*blows a kiss*", "for you 💕", "love ya!"]), for: 1.4, at: t + 0.8) }
+        case .peekaboo:
+            if chance(0.55) { say(line("peekaboo", ["peekaboo! 👀", "boo!", "found you!", "where'd I go?"]), for: 1.4, at: t + 1.35) }
+        case .bubblegum:
+            if chance(0.35) { say(line("gum", ["*chews*", "bubble gum time 🍬", "watch it grow…", "chew chew chew"]), for: 1.6) }
+        case .vibe:
+            if chance(0.45) { say(line("vibe", ["vibing 🎧", "this song is great", "♪ nod nod ♪", "can't hear you, music's on", "turn it up!"]), for: 1.8, at: t + 0.7) }
+        case .snack:
+            if chance(0.4) { say(line("snack", ["snack time 🍪", "nom nom nom", "just one bite…", "crumbs everywhere"]), for: 1.6, at: t + 0.5) }
+        case .snow:
+            if chance(0.6) { say(line("snow", ["snow! ❄️", "it's snowing!!", "brrr, pretty though", "catch a snowflake!"]), for: 1.8, at: t + 0.5) }
+        case .drained:
+            emit(.battery, life: 2.4, x: 0, y: 2, vy: 8)
+            squash.v += 4
+        case .confused:
+            emit(.question, count: 2, spread: 12, life: 1.4, x: 16, vy: 22, delay: 0.5)
+            emit(.key, life: 1.8, x: -18, y: 0, vy: 14, delay: 0.3)
+        case .lostSignal:
+            emit(.noSignal, life: 2.2, x: 0, y: 6, vy: 6, delay: 0.2)
         default: break
         }
     }
@@ -703,7 +801,7 @@ final class PetController: NSObject {
         walkTo = nil
         flyTo = nil
         setMood(.leaving)
-        let v = screen.frame
+        let v = screen?.frame ?? window.frame
         // Off the nearest side.
         let left = window.frame.midX - v.minX < v.maxX - window.frame.midX
         awayEdge = left ? v.minX - Self.size.width - 10 : v.maxX + 10
@@ -856,7 +954,7 @@ final class PetController: NSObject {
         guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               app != .current, mood == .idle, !holding else { return }
         let t = CACurrentMediaTime()
-        let toward: CGFloat = window.frame.midX > screen.frame.midX ? -1 : 1
+        let toward: CGFloat = window.frame.midX > (screen?.frame ?? window.frame).midX ? -1 : 1
         glance = (CGPoint(x: toward, y: 0.5), t + 1.4)
         guard t - lastQuip > 30, chance(0.45) else { return }
         lastQuip = t
@@ -963,7 +1061,9 @@ final class PetController: NSObject {
 
         brain.pose = pose
         let still = mood == .sleeping && act == nil && pose.lift == 0 && walkTo == nil && !holding
-        schedule(still ? 1.0 / 20 : 1.0 / 60)
+        // Only breathing (nothing else moving, no blink due, the cursor still):
+        // 30 frames a second look the same and cost half.
+        schedule(still ? 1.0 / 20 : resting ? 1.0 / 30 : 1.0 / 60)
     }
 
     static func bubbleWidth(_ text: String) -> CGFloat {
@@ -987,7 +1087,7 @@ final class PetController: NSObject {
             }
             var chats: [NSRect] = []
             if chat.panel.isVisible { chats.append(chat.barFrame.insetBy(dx: -6, dy: -6)) }
-            let visible = screen.visibleFrame.insetBy(dx: -4, dy: -4)
+            let visible = (screen?.visibleFrame ?? f).insetBy(dx: -4, dy: -4)
             let away: CGFloat = chats.first.map { $0.midX > x ? -1 : 1 } ?? 1
             // Clear of the chat, on screen, and inside the pet's own window (which
             // would cut it off).
@@ -1101,6 +1201,27 @@ final class PetController: NSObject {
         if !running, wasRunning { answered(t) }
         wasRunning = running
 
+        // The answer needs an approval: it points it out.
+        let asking = model.approval != nil
+        if asking, !wasAsking, mood == .thinking || free {
+            perform(chance(0.5) ? .doubleTake : .perk, t, side: chat.panel.frame.midX > window.frame.midX ? 1 : -1)
+            emit(.bang, life: 0.9, x: 22, vy: 20)
+            if chance(0.6) { say(line("approval", ["needs your OK 👀", "psst, it's asking you", "your call!", "permission time ✋", "should we let it?"]), for: 2) }
+        }
+        wasAsking = asking
+        // A long answer: once, a little impatience (after 45 s).
+        if running {
+            if runStart == nil { runStart = t }
+            if !saidLong, let s = runStart, t - s > 45, mood == .thinking, act == nil {
+                saidLong = true
+                perform(.tapFoot, t)
+                if chance(0.6) { say(line("longwait", ["this is a big one…", "still thinking 🤔", "deep thoughts take time", "almost there… probably"]), for: 2) }
+            }
+        } else {
+            runStart = nil
+            saidLong = false
+        }
+
         if moodUntil > 0, t > moodUntil { setMood(.idle) }
         if mood == .thinking, !running { setMood(.idle) }
         if mood == .idle || mood == .listening {
@@ -1209,15 +1330,34 @@ final class PetController: NSObject {
         if m.error == "Stopped." {
             perform(.shrug, t)
             if chance(0.35) { say(line("stop", ["ok, stopping!", "nevermind then", "cut short ✂️", "stopped!"]), for: 1.4) }
-        } else if m.error != nil {
+        } else if let error = m.error {
             setMood(.sad, for: 3.2)
-            perform([ActKind.sigh, .shrug][Int.random(in: 0..<2)], t)
-            emit(.sweat, life: 1.2, x: 26, y: -10, vy: -14)
-            say(line("error", ["oh no…", "that didn't work 😔", "oops", "uh oh", "hmm, try again?", "not my fault! …maybe", "😿",
-                               "the robots are tired", "something broke…"]), for: 2.2)
+            // What went wrong shows: out of usage, signed out, no tool, offline.
+            switch AnswerProblem(error) {
+            case .usageLimit:
+                perform(.drained, t)
+                say(line("limit", ["out of juice 🪫", "I need a recharge…", "all used up 😮‍💨", "limit reached… nap time?",
+                                   "no more brain power today"]), for: 2.4)
+            case .signedOut:
+                perform(.confused, t)
+                say(line("signin", ["who am I talking to? 🔑", "we need to sign in!", "locked out 🔒", "it forgot who we are…"]), for: 2.4)
+            case .missingTool:
+                perform(.shrug, t)
+                emit(.question, count: 2, spread: 14, life: 1.4, x: 10, vy: 24, delay: 0.4)
+                say(line("missing", ["where did my brain go? 🧠", "something's missing…", "can't find the tool 🔧", "nothing to talk to!"]), for: 2.4)
+            case .offline:
+                perform(.lostSignal, t)
+                say(line("offline", ["no signal… 📡", "hello? internet?", "we're offline 😶‍🌫️", "can't reach anyone…"]), for: 2.4)
+            default:
+                perform([ActKind.sigh, .shrug][Int.random(in: 0..<2)], t)
+                emit(.sweat, life: 1.2, x: 26, y: -10, vy: -14)
+                say(line("error", ["oh no…", "that didn't work 😔", "oops", "uh oh", "hmm, try again?", "not my fault! …maybe", "😿",
+                                   "the robots are tired", "something broke…"]), for: 2.2)
+            }
         } else {
             setMood(.happy, for: 2.6)
-            switch Int.random(in: 0..<6) {
+            switch Int.random(in: 0..<7) {
+            case 6: perform(.backflip, t)
             case 0: hop(3, gap: 0.5); emit(.heart, count: 3, spread: 26, life: 1.6)
             case 1: perform(.spin, t); hop(1, at: t + 0.9)
             case 2: perform(.dance, t)
@@ -1273,8 +1413,11 @@ final class PetController: NSObject {
                 // Small things most of the time; a bigger scene (a butterfly, juggling,
                 // a balloon…) only now and then, never two within ~2 minutes, and
                 // not the same one twice in a row.
-                let scenes: [ActKind] = [.butterfly, .soap, .juggle, .propeller, .meditate, .paperPlane, .ball, .book, .raincloud,
-                                         .balloon, .tea, .yoyo, .pushups, .sitKick, .checkTime, .dance, .bigJump, .water, .nap, .skipRope]
+                var scenes: [ActKind] = [.butterfly, .soap, .juggle, .propeller, .meditate, .paperPlane, .ball, .book, .raincloud,
+                                         .balloon, .tea, .yoyo, .pushups, .sitKick, .checkTime, .dance, .bigJump, .water, .nap, .skipRope,
+                                         .backflip, .bubblegum, .vibe, .snack]
+                // Snow only in winter (December to February).
+                if [12, 1, 2].contains(Calendar.current.component(.month, from: Date())) { scenes.append(.snow) }
                 if t > nextScene, chance(0.35) {
                     let names = scenes.map { "\($0)" } + ["fetch", "peekOut"]
                     let pick = line("scene", names)
@@ -1284,8 +1427,9 @@ final class PetController: NSObject {
                 } else {
                     var kinds: [ActKind] = [.wiggle, .lookAround, .lookAround, .hum, .stretch, .sneeze, .peek, .nod, .spin,
                                             .tapFoot, .hiccup, .whistle, .shiver, .sproutPat, .flex, .wink, .scratchHead,
-                                            .sideStretch, .pebbleKick, .tinyBounce, .lookUp, .giggle, .raspberry, .salute, .clap]
-                    if t - mouseMovedAt < 3, hypot(mouse.x - window.frame.midX, mouse.y - window.frame.minY) < 300 { kinds += [.wave, .wave] }
+                                            .sideStretch, .pebbleKick, .tinyBounce, .lookUp, .giggle, .raspberry, .salute, .clap,
+                                            .jumpingJacks, .peekaboo]
+                    if t - mouseMovedAt < 3, hypot(mouse.x - window.frame.midX, mouse.y - window.frame.minY) < 300 { kinds += [.wave, .wave, .blowKiss] }
                     perform(kinds.randomElement()!, t)
                 }
             }
@@ -1331,8 +1475,7 @@ final class PetController: NSObject {
     // Off the nearest side of the screen and back: with something it found,
     // or peeking back in from the edge first.
     private func startOuting(_ kind: Outing) {
-        guard !chat.panel.isVisible else { return perform(.lookAround) }
-        let v = screen.frame
+        guard !chat.panel.isVisible, let v = screen?.frame else { return perform(.lookAround) }
         let left = window.frame.midX - v.minX < v.maxX - window.frame.midX
         let W = Self.size.width, half = Self.bodyW / 2
         outingSide = left ? -1 : 1
@@ -1504,6 +1647,20 @@ final class PetController: NSObject {
     private var flyStart: Double = 0
     private var flyBlocked = 0
 
+    // For DebugHooks: "act:<kind>", "screens", "wake" (as after 5 minutes
+    // asleep); what it's doing for "state".
+    func debug(_ command: String) {
+        let t = CACurrentMediaTime()
+        if command.hasPrefix("act:"), let kind = ActKind.allCases.first(where: { "act:\($0)" == command }) { perform(kind, t) }
+        if command == "screens" { screensChanged() }
+        // As if its display went away: stranded off every screen.
+        if command == "offscreen" { window.setFrameOrigin(NSPoint(x: -20000, y: -20000)); screensChanged() }
+        if command == "wake" { pausedAt = t - 300; woke() }
+    }
+    var debugState: String {
+        "mood=\(mood) act=\(act.map { "\($0.kind)" } ?? "-") fps=\(Int((1 / max(interval, 0.001)).rounded())) origin=\(window.frame.origin) home=\(home) lift=\(Int(pose.lift)) flip=\(String(format: "%.2f", pose.flip)) gum=\(String(format: "%.2f", pose.gum)) phones=\(String(format: "%.2f", pose.headphones)) bubble=\(brain.bubble?.text ?? "-") particles=\(brain.particles.map { "\($0.kind)" }.joined(separator: ",")) resting=\(resting) mouseStill=\(String(format: "%.1f", CACurrentMediaTime() - mouseMovedAt)) lean.v=\(Int(lean.v)) sprout.v=\(Int(sprout.v)) arms.v=\(Int(armL.v)),\(Int(armR.v)) squash.v=\(String(format: "%.3f", squash.v))"
+    }
+
     // Brought back from Hide for a While (Settings).
     func comeBackIfAway() {
         if mood == .away { comeBack() } else if mood == .leaving { walkTo = nil; setMood(.idle) }
@@ -1644,6 +1801,7 @@ final class PetController: NSObject {
         if let l = launches.first, t >= l.at, pose.lift <= 0.5, !holding {
             launches.removeFirst()
             liftV = mood == .happy ? l.v * 1.15 : l.v
+            launchV = liftV
             squash.v -= 9
         }
         if holding || mood == .flying {
@@ -1689,6 +1847,20 @@ final class PetController: NSObject {
         pose.skip = act?.kind == .skipRope && t >= (act?.start ?? 0) ? .pi + 2 * .pi * (t - act!.start - 0.44) / 0.62 : 0
         ease(&pose.wink, act?.kind == .wink && t >= act!.start ? bell((t - act!.start) / act!.duration) * 1.6 : 0, 18, dt)
         ease(&pose.sproutScale, act?.kind == .water && t >= act!.start ? 1 + 0.45 * bell(max(0, (t - act!.start) / act!.duration - 0.35) / 0.65) : 1, 6, dt)
+        // A backflip: one turn over while it's in the air, by how far through the jump it is.
+        if let a = act, a.kind == .backflip, t >= a.start, pose.lift > 0, launchV > 0 {
+            let q = min(1, max(0, (launchV - liftV) / (2 * launchV)))
+            pose.flip = q * q * (3 - 2 * q) * 2 * .pi * -a.side
+        } else {
+            pose.flip = 0
+        }
+        if let a = act, a.kind == .bubblegum, t >= a.start {
+            let p = (t - a.start) / a.duration
+            pose.gum = p > 0.25 && p < 0.82 ? CGFloat(pow((p - 0.25) / 0.57, 2)) * (1 + 0.04 * CGFloat(sin(t * 14))) : 0
+        } else {
+            pose.gum = 0
+        }
+        ease(&pose.headphones, act?.kind == .vibe && t >= act!.start && t < act!.start + act!.duration - 0.35 ? 1 : 0, 10, dt)
         if T.propeller { pose.propeller += dt * 22 } else { pose.propeller = 0 }
         if !holding { pose.ropeAngle *= 1 - min(1, 10 * dt); ease(&pose.rope, 0, 18, dt) }
         ease(&pose.footL, T.footL, 22, dt)
@@ -1711,7 +1883,20 @@ final class PetController: NSObject {
         ease(&pose.browShow, T.browShow, 8, dt)
         ease(&pose.shades, T.shades, act?.kind == .shadesOn || act?.kind == .shadesOff ? 7 : 4, dt)
         ease(&pose.dangle, holding ? 1 : 0, 10, dt)
+
+        // At rest: nothing but breathing and the sprout's sway to draw.
+        let sinceBlink = t - blinkAt
+        func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 0.02 }
+        resting = act == nil && (mood == .idle || mood == .sleepy) && walkTo == nil && flyTo == nil && !holding && outing == nil
+            && pose.lift == 0 && liftV == 0 && launches.isEmpty && crouches.isEmpty && brain.particles.isEmpty
+            && t >= talkUntil && t - mouseMovedAt > 0.6 && !(sinceBlink >= 0 && sinceBlink < 0.25) && nextBlink - t > 0.06
+            && abs(squash.v) < 0.09 && abs(lean.v) < 3 && abs(sprout.v) < 6 && abs(armL.v) < 6 && abs(armR.v) < 6
+            && abs(float.v) < 1 && abs(swing.x) < 0.5 && pose.rope < 0.01 && pose.propeller == 0
+            && near(pose.lookX, T.lookX) && near(pose.lookY, T.lookY) && near(pose.lid, T.lid) && near(pose.smile, T.smile)
+            && near(pose.mouth, T.mouth) && near(pose.wide, T.wide) && near(pose.facing, T.facing)
+            && pose.joy < 0.02 && pose.dizzy < 0.02 && pose.awe < 0.02 && pose.tongue < 0.02 && pose.headphones < 0.01 && pose.wink < 0.01
     }
+    private var resting = false
 
     // What it's doing now, blended over the mood by how far along it is.
     private func applyAct(_ a: Act, _ t: Double, _ dt: CGFloat, _ T: inout PetTargets, _ turn: inout CGFloat,
@@ -1993,6 +2178,91 @@ final class PetController: NSObject {
         case .cross:
             T.browShow = 1; T.brow = 1; T.smile = -0.5; T.mouth = max(T.mouth, 0.2); T.lean += s * 6 * e
             T.armL = max(T.armL, 30 * e); T.armR = max(T.armR, 30 * e); T.squash += 0.06 * e
+        case .backflip:
+            // The turn itself is pose.flip (animate): here, arms up and glee.
+            T.armL = max(T.armL, 150 * e); T.armR = max(T.armR, 150 * e); T.joy = max(T.joy, e); T.smile = 0.9
+            T.mouth = max(T.mouth, 0.35 * e)
+            if fire(1, p > 0.8) { emit(.sparkle, count: 4, spread: 30, life: 0.8, y: -10, vy: 40, delay: 0.06) }
+        case .jumpingJacks:
+            // Arms up in the air, down on the ground.
+            let up = pose.lift > 2
+            T.armL = max(T.armL, up ? 165 : 15); T.armR = max(T.armR, up ? 165 : 15)
+            T.footL = max(T.footL, up ? 3 : 0); T.footR = max(T.footR, up ? 3 : 0)
+            T.smile = 0.8; T.mouth = max(T.mouth, 0.18); T.blush = max(T.blush, 0.45 + 0.35 * e)
+        case .blowKiss:
+            // A hand to its lips (eyes shut, puckered), then out toward you.
+            if p < 0.45 {
+                arm(118 * CGFloat(min(1, p / 0.15))); T.lid = min(T.lid, 0.2); T.mouth = max(T.mouth, 0.1); T.smile = 0.05
+            } else {
+                arm(150 * e); T.smile = 0.95; T.joy = max(T.joy, 0.5 * e)
+            }
+            T.blush = max(T.blush, 0.85); T.lookX = 0.5 * s
+        case .peekaboo:
+            // Hands over its eyes… then boo!
+            if p < 0.6 {
+                let q = CGFloat(min(1, p / 0.12))
+                T.armL = max(T.armL, 125 * q); T.armR = max(T.armR, 125 * q); T.lid = 0; T.smile = 0.75
+                T.lean += CGFloat(sin(t * 5)) * 3 * q
+            } else {
+                if fire(1, true) { squash.v -= 7; emit(.sparkle, count: 3, spread: 24, life: 0.7, y: -10, vy: 30, delay: 0.05) }
+                T.armL = max(T.armL, 110 * e); T.armR = max(T.armR, 110 * e); T.wide = 1; T.mouth = max(T.mouth, 0.55); T.smile = 1
+            }
+        case .bubblegum:
+            // Chews, blows a pink bubble (pose.gum, in animate) that grows till it pops.
+            if p < 0.25 {
+                T.mouth = max(T.mouth, 0.08 + 0.12 * CGFloat(abs(sin(t * 9)))); T.smile = 0.45
+            } else if p < 0.82 {
+                let g = CGFloat((p - 0.25) / 0.57)
+                T.mouth = 0.1; T.smile = 0.2; T.lid = min(T.lid, 1 - 0.3 * g); T.lookX = 0; T.lookY = -0.2 - 0.3 * g
+                T.blush = max(T.blush, 0.55 + 0.35 * g)
+            } else {
+                if fire(1, true) {
+                    squash.v += 5
+                    emit(.sparkle, count: 5, spread: 14, life: 0.5, y: -40, vy: 20, delay: 0)
+                    if chance(0.5) { say(line("pop", ["pop!", "oh! 🫧", "aww, it popped"]), for: 1) }
+                }
+                T.wide = 1; T.mouth = max(T.mouth, 0.4); T.blush = 1; T.smile = 0.6
+            }
+        case .vibe:
+            // Headphones on (animate), bobbing to the beat.
+            let beat = CGFloat(sin(t * 7.5))
+            T.lid = min(T.lid, 0.4); T.smile = 0.85; T.lean += beat * 7 * e
+            T.squash += CGFloat(abs(sin(t * 7.5))) * 0.05 * e; T.sprout += beat * 10 * e
+            T.footR = max(T.footR, CGFloat(abs(sin(t * 7.5))) * 4 * e)
+            if p > 0.15, p < 0.85, chance(Double(dt) * 1.3) { emit(.note, spread: 26, life: 1.5, x: 0, vy: 30, delay: 0) }
+        case .snack:
+            // A cookie, three bites with crumbs and chewing in between.
+            let bites = min(3, Int(p * 4))
+            prop = PetProp(kind: .cookie, x: 13 * s, y: 24, phase: CGFloat(bites) / 3)
+            for k in 1...3 where fire(1 << k, bites >= k) {
+                squash.v += 2
+                emit(.dust, count: 2, spread: 6, life: 0.5, x: 10 * s, y: -48, vx: 12 * s, vy: -14, delay: 0.05)
+            }
+            T.armL = max(T.armL, 75 * e); T.armR = max(T.armR, 75 * e)
+            T.mouth = max(T.mouth, 0.08 + 0.14 * CGFloat(abs(sin(t * 12)))); T.smile = 0.7; T.blush = max(T.blush, 0.6)
+            T.lid = min(T.lid, p > 0.9 ? 1 : 0.7); T.lookX = 0.3 * s; T.lookY = -0.3
+            if p > 0.9 { T.joy = max(T.joy, 0.7) }
+        case .snow:
+            // Snowflakes drift down; it looks up, catches one on its tongue, shivers.
+            if p > 0.05, p < 0.85, chance(Double(dt) * 9) {
+                emit(.snowflake, spread: 110, life: 2.8, x: 0, y: 110, vx: 0, vy: -45, delay: 0)
+            }
+            T.lookY = 0.9; T.lookX = CGFloat(sin(t * 0.9)) * 0.5; T.wide = max(T.wide, 0.4); T.smile = 0.8
+            if p > 0.45, p < 0.65 { T.tongue = bell((p - 0.45) / 0.2); T.mouth = max(T.mouth, 0.2); T.lookY = 1 }
+            if p > 0.8 { T.lean += CGFloat(sin(t * 60)) * 2.5 * CGFloat((p - 0.8) / 0.2); T.lid = min(T.lid, 0.8) }
+        case .drained:
+            // Out of energy: it sags and droops.
+            T.squash += 0.22 * e; T.lid = min(T.lid, 0.35); T.smile = -0.3; T.armL = -10; T.armR = -10
+            T.lookY = -0.5; T.sprout = -30 * e; T.browShow = max(T.browShow, 0.6 * e); T.brow = -0.6
+        case .confused:
+            arm(165 + CGFloat(sin(t * 22)) * 8 * e); T.lookX = CGFloat(sin(t * 2.5)) * 0.8; T.lookY = 0.3
+            T.browShow = max(T.browShow, 0.8 * e); T.brow = -0.4; T.smile = -0.1
+        case .lostSignal:
+            // Arms up like an antenna, turning about for a signal.
+            let sweep = CGFloat(sin(t * 3.4))
+            T.armL = max(T.armL, 150 * e); T.armR = max(T.armR, 150 * e); T.lean += sweep * 10 * e
+            T.lookY = 0.8; T.lookX = sweep * 0.7; T.browShow = max(T.browShow, 0.7 * e); T.brow = -0.5; T.smile = -0.2
+            T.sprout += sweep * 18 * e
         }
     }
 }
@@ -2215,12 +2485,21 @@ struct PetCreature: View {
 
                 PetTop(p: p, kind: look.top, c: c)
                     .offset(y: -h / 2 - 6)
+
+                if p.headphones > 0.01 {
+                    PetHeadphones(c: c)
+                        .frame(width: w + 8, height: h * 0.78)
+                        .offset(y: -h * 0.12 - 6 * (1 - p.headphones))
+                        .opacity(Double(min(1, p.headphones * 1.5)))
+                }
             }
             .frame(width: w, height: h)
             .scaleEffect(x: sx * max(0.16, abs(turnCos)) * look.width, y: sy * look.height, anchor: .bottom)
             .offset(y: -5)
         }
         .frame(width: 140, height: 140, alignment: .bottom)
+        // A somersault turns it round the middle of its body.
+        .rotationEffect(.radians(Double(p.flip)), anchor: UnitPoint(x: 0.5, y: 1 - (5 + h / 2) / 140))
         // Leaning far over (a trip), it rests on its side instead of sinking into the floor.
         .rotationEffect(.degrees(Double(p.lean)), anchor: .bottom)
         .offset(y: -abs(sin(Double(p.lean) * .pi / 180)) * Double(w) * 0.42)
@@ -2268,6 +2547,43 @@ struct PetFace: View {
 
             PetMouth(p: p, c: c)
                 .offset(y: 10)
+
+            // Bubble gum, blown from its mouth.
+            if p.gum > 0.01 {
+                let d = 4 + p.gum * 26
+                Circle()
+                    .fill(RadialGradient(colors: [Color(red: 1, green: 0.8, blue: 0.9), Color(red: 1, green: 0.55, blue: 0.75)],
+                                         center: UnitPoint(x: 0.35, y: 0.3), startRadius: 0, endRadius: d * 0.6))
+                    .overlay(Circle().stroke(Color(red: 0.92, green: 0.42, blue: 0.62).opacity(0.5), lineWidth: 0.8))
+                    .overlay(Circle().fill(.white.opacity(0.7)).frame(width: d * 0.22, height: d * 0.22).offset(x: -d * 0.2, y: -d * 0.2))
+                    .frame(width: d, height: d)
+                    .offset(y: 12 + d * 0.12)
+            }
+        }
+    }
+}
+
+// Over-ear headphones (vibing): a band over the head, a cup on each side.
+struct PetHeadphones: View {
+    let c: PetColors
+
+    var body: some View {
+        GeometryReader { g in
+            let w = g.size.width, h = g.size.height
+            ZStack {
+                Path { path in
+                    path.move(to: CGPoint(x: 5, y: h * 0.62))
+                    path.addQuadCurve(to: CGPoint(x: w - 5, y: h * 0.62), control: CGPoint(x: w / 2, y: -h * 0.42))
+                }
+                .stroke(Color(white: 0.22), style: StrokeStyle(lineWidth: 3.2, lineCap: .round))
+                ForEach([-1.0, 1.0], id: \.self) { side in
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(LinearGradient(colors: [Color(white: 0.32), Color(white: 0.16)], startPoint: .top, endPoint: .bottom))
+                        .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).fill(c.cheek.opacity(0.85)).padding(2.5))
+                        .frame(width: 11, height: 19)
+                        .position(x: side < 0 ? 5 : w - 5, y: h * 0.66)
+                }
+            }
         }
     }
 }
@@ -2643,6 +2959,27 @@ struct PetPropView: View {
                 Capsule().fill(.white.opacity(0.7)).frame(width: 2, height: 9)
             }
             .rotationEffect(.degrees(Double(prop.angle)))
+        case .cookie:
+            // Bitten on the side toward the mouth, a bite each third (phase 1: gone).
+            let bites = min(3, Int(prop.phase * 3 + 0.01))
+            ZStack {
+                Circle().fill(Color(red: 0.86, green: 0.63, blue: 0.36))
+                Circle().stroke(Color(red: 0.7, green: 0.46, blue: 0.24), lineWidth: 0.8)
+                ForEach(0..<4, id: \.self) { i in
+                    Circle().fill(Color(red: 0.36, green: 0.22, blue: 0.14))
+                        .frame(width: 2.6, height: 2.6)
+                        .offset(x: [3.5, -2, 1, -4][i], y: [-3, -4, 3, 2.5][i])
+                }
+                ForEach(0..<bites, id: \.self) { i in
+                    Circle().frame(width: 8, height: 8)
+                        .offset(x: [-8, -6, -2][i], y: [-4, 3, -1][i])
+                        .blendMode(.destinationOut)
+                }
+            }
+            .compositingGroup()
+            .frame(width: 16, height: 16)
+            .scaleEffect(x: prop.x < 0 ? -1 : 1, y: 1)
+            .opacity(bites >= 3 ? 0 : 1)
         }
     }
 }
@@ -2691,8 +3028,9 @@ struct PetParticleView: View {
         let k = age / particle.life
         if k >= 0, k <= 1 {
             let fadeIn = min(1, k * 7), fadeOut = 1 - pow(k, 2.2)
-            let pop = particle.kind == .sparkle || particle.kind == .bang || particle.kind == .star ? 0.6 + 0.6 * bell(min(1, k * 2)) : 1
-            let wobble = particle.kind == .heart || particle.kind == .note || particle.kind == .z || particle.kind == .question ? CGFloat(sin(age * 5 + Double(particle.id))) * 5 : 0
+            let pop = [.sparkle, .bang, .star, .battery, .key, .noSignal].contains(particle.kind) ? 0.6 + 0.6 * bell(min(1, k * 2)) : 1
+            let wobble = particle.kind == .heart || particle.kind == .note || particle.kind == .z || particle.kind == .question || particle.kind == .snowflake
+                ? CGFloat(sin(age * 5 + Double(particle.id))) * 5 : 0
             let gravity: CGFloat = particle.kind == .tear || particle.kind == .sweat ? -60 * CGFloat(age * age) : 0
             symbol(k)
                 .scaleEffect(pop)
@@ -2725,6 +3063,17 @@ struct PetParticleView: View {
             Text("?").font(.system(size: 16, weight: .black, design: .rounded)).foregroundStyle(Color(red: 0.45, green: 0.5, blue: 0.9))
         case .dust:
             Circle().fill(Color.gray.opacity(0.35)).frame(width: 5 + k * 8, height: 5 + k * 8)
+        case .snowflake:
+            Image(systemName: "snowflake").font(.system(size: 8 + CGFloat(particle.id % 3) * 2, weight: .semibold))
+                .foregroundStyle(Color(red: 0.72, green: 0.86, blue: 1))
+                .rotationEffect(.degrees(k * 180))
+        case .battery:
+            Image(systemName: "battery.0percent").font(.system(size: 16, weight: .semibold)).foregroundStyle(Color(red: 0.95, green: 0.35, blue: 0.35))
+        case .key:
+            Image(systemName: "key.fill").font(.system(size: 11)).foregroundStyle(Color(red: 1, green: 0.75, blue: 0.25))
+                .rotationEffect(.degrees(-30 + sin(k * 12) * 15))
+        case .noSignal:
+            Image(systemName: "wifi.slash").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color(red: 0.5, green: 0.55, blue: 0.7))
         }
     }
 }
@@ -2809,6 +3158,16 @@ enum PetRender {
             ("sad", with { $0.lid = 0.7; $0.smile = -0.65; $0.browShow = 1; $0.brow = -1; $0.lookY = -0.55; $0.squash = 0.06; $0.sprout = -18 }),
             ("love", with { $0.joy = 1; $0.smile = 0.85; $0.mouth = 0.2; $0.blush = 1; $0.lean = 7; $0.armL = 45; $0.armR = 45 }),
             ("dizzy", with { $0.dizzy = 1; $0.spin = 2; $0.smile = -0.15; $0.mouth = 0.3; $0.lean = 9 }),
+            ("backflip", with { $0.flip = -2.2; $0.lift = 55; $0.joy = 1; $0.smile = 0.9; $0.mouth = 0.35; $0.armL = 150; $0.armR = 150 }),
+            ("jumpingJacks", with { $0.lift = 25; $0.armL = 165; $0.armR = 165; $0.footL = 3; $0.footR = 3; $0.smile = 0.8; $0.mouth = 0.18; $0.blush = 0.8 }),
+            ("blowKiss", with { $0.armR = 118; $0.lid = 0.2; $0.mouth = 0.1; $0.smile = 0.05; $0.blush = 0.85; $0.lookX = 0.5 }),
+            ("peekaboo", with { $0.armL = 125; $0.armR = 125; $0.lid = 0; $0.smile = 0.75 }),
+            ("bubblegum", with { $0.gum = 0.85; $0.mouth = 0.1; $0.smile = 0.2; $0.lid = 0.75; $0.lookY = -0.45; $0.blush = 0.85 }),
+            ("vibe", with { $0.headphones = 1; $0.lid = 0.4; $0.smile = 0.85; $0.lean = 6; $0.sprout = 8 }),
+            ("snack", with { $0.prop = PetProp(kind: .cookie, x: 13, y: 24, phase: 1.0 / 3); $0.armL = 75; $0.armR = 75; $0.mouth = 0.2; $0.smile = 0.7; $0.lid = 0.7; $0.lookX = 0.3; $0.lookY = -0.3 }),
+            ("snow", with { $0.lookY = 1; $0.tongue = 1; $0.mouth = 0.2; $0.wide = 0.4; $0.smile = 0.8 }),
+            ("drained", with { $0.squash = 0.22; $0.lid = 0.35; $0.smile = -0.3; $0.armL = -10; $0.armR = -10; $0.lookY = -0.5; $0.sprout = -30; $0.browShow = 0.6; $0.brow = -0.6 }),
+            ("lostSignal", with { $0.armL = 150; $0.armR = 150; $0.lean = 8; $0.lookY = 0.8; $0.lookX = 0.6; $0.browShow = 0.7; $0.brow = -0.5; $0.smile = -0.2; $0.sprout = 14 }),
         ]
         for (name, pose) in poses {
             let brain = PetBrain()

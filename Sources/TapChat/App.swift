@@ -63,6 +63,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = UpdateController.shared
         panel = PanelController(model: model)
         model.openSettings = { [weak self] in self?.showSettings() }
+        model.openSetup = { [weak self] in self?.showSetup() }
+        Connectivity.start()
         model.openSideChat = { [weak self] text in self?.openSideChat(text) }
         model.toggleSideChat = { [weak self] in self?.toggleSideChat() }
         // The onboarding's arrow follows the glass as it opens into a chat or shrinks to the bar.
@@ -359,6 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if side == nil {
             let m = ChatModel(side: true)
             m.openSettings = { [weak self] in self?.showSettings() }
+            m.openSetup = { [weak self] in self?.showSetup() }
             let s = PanelController(model: m, parent: panel)
             s.onDismiss = { [weak self] in self?.sideOpen = false }
             side = s
@@ -473,6 +476,8 @@ struct SettingsView: View {
     @State private var petLook = PetLook.selected
     @State private var petLibrary: [(id: String, name: String)] = []
     @State private var creatingPet = false
+    @State private var customizingPet = false
+    @State private var petTalk = PetTalk.current
     @State private var questionRail = Settings.questionRail
     @State private var questionSummaries = Settings.questionSummaries
     @State private var showMemories = false
@@ -843,12 +848,42 @@ struct SettingsView: View {
                         .menuIndicator(.hidden)
                         .fixedSize()
                     }
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Appearance")
+                            Text("Colors, shape, what's on its head and how lively it is.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Customize…") { customizingPet = true }
+                    }
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Talk")
+                            Text("How often it says something in a speech bubble.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Picker("Talk", selection: $petTalk) {
+                            ForEach(PetTalk.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        .onChange(of: petTalk) { PetTalk.current = petTalk }
+                    }
                 }
             }
         }
         .formStyle(.grouped)
         .sheet(isPresented: $showMemories) { MemoriesSheet() }
         .sheet(isPresented: $creatingPet) { CreatePetSheet() }
+        .sheet(isPresented: $customizingPet) {
+            PetCustomizeSheet(from: petLook) { id in
+                petLibrary = PetLook.library()
+                // Saved over the one in use: shown again (the pet notices).
+                if petLook == id { PetLook.selected = id } else { petLook = id }
+            }
+        }
         // Always at the bottom, under the scrolling settings.
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
