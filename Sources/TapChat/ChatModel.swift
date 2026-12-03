@@ -154,6 +154,11 @@ final class ChatModel {
     @ObservationIgnored var openSettings: (() -> Void)?
     // Setup (sign in, install a tool): from an answer that failed for want of it.
     @ObservationIgnored var openSetup: (() -> Void)?
+    // Side chats: whether this one sends the main chat along as background
+    // (Settings → Chat sets it for new side chats), and the main chat's
+    // messages so far (set by the app).
+    var knowsMain = Settings.sideKnowsMain
+    @ObservationIgnored var mainMessages: (() -> [Message])?
     @ObservationIgnored var onDropped: (() -> Void)?
     @ObservationIgnored private var bannerClear: DispatchWorkItem?
     @ObservationIgnored private var handle: RunHandle?
@@ -1009,6 +1014,7 @@ final class ChatModel {
                              history: Array(chat.messages.dropLast(2)), question: question)
         req.fastTier = fastTier
         req.workDir = Settings.fileEditing ? Paths.workspace(for: chat.id) : nil
+        if isSide, knowsMain { req.mainChat = mainMessages?() ?? [] }
         runInfo = (runModel, fellBackFrom != nil)
         let chatId = chat.id
         let onEvent: (RunEvent) -> Void = { [weak self] event in

@@ -334,7 +334,7 @@ struct PetLook: Equatable {
                "\(exe)" --check-pet "/path/to/pet.json"
                It prints OK with the pet's name, or every problem to fix (and warnings for anything ignored), and writes preview images of the pet in many poses (idle, happy, thinking, asleep, held, sunglasses, dizzy, and more) into a folder next to the file, named after it. Fix every problem and run it again until it prints OK, then look at the previews: the face should be clear, the colors should match the description, and what's on its head should look right in every pose.
             3. If you can't run commands, go through the file field by field against this list, and say that the user should run the check above.
-            4. Then the user imports it: TapChat Settings → Other → Pet → Import…, and picks it under Look.
+            4. Then the user imports it: TapChat Settings → Pet → Add Pet → Import Pet File…, and picks it under Look.
 
             Reply with the complete JSON file (in a code block), then one line on what you checked.
             """

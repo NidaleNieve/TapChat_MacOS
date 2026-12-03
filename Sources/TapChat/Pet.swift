@@ -357,6 +357,7 @@ final class PetController: NSObject {
         // Fades in as it falls, rather than popping up.
         window.alphaValue = 0
         window.orderFrontRegardless()
+        stayBehindChat()
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.45
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -372,6 +373,13 @@ final class PetController: NSObject {
         observers = []
         window.orderOut(nil)
         window.close()
+    }
+
+    // Behind the chat when both are up (unless it's in your hand): it never
+    // pops over the chat by itself.
+    private func stayBehindChat() {
+        guard chat.panel.isVisible, !holding, flyTo == nil, window.level == .floating else { return }
+        window.order(.below, relativeTo: chat.panel.windowNumber)
     }
 
     private func pause() {
@@ -842,6 +850,8 @@ final class PetController: NSObject {
             return
         }
         lastBoop = t
+        // A click can bring its window forward: back behind the chat.
+        DispatchQueue.main.async { [weak self] in self?.stayBehindChat() }
         if mood == .sleeping || mood == .sleepy { wake(t); return }
         let kinds: [ActKind] = [.boop, .giggle, .rollEyes, .raspberry, .spin, .startle, .cross, .blushHide]
         let names = kinds.map { "\($0)" }
@@ -893,6 +903,7 @@ final class PetController: NSObject {
         let t = CACurrentMediaTime()
         window.setFrameOrigin(NSPoint(x: awayEdge, y: home.y))
         window.orderFrontRegardless()
+        stayBehindChat()
         setMood(.idle)
         walkSpeed = 70
         walkTo = home.x
@@ -1114,6 +1125,9 @@ final class PetController: NSObject {
 
         // The chat opening: it perks up toward it.
         let chatVisible = chat.panel.isVisible
+        // The chat opening goes over the pet, and stays over it (it can have
+        // been put in front since: coming back, appearing).
+        if chatVisible, !wasChatVisible { stayBehindChat() }
         if chatVisible, !wasChatVisible, act == nil, mood == .idle || mood == .listening { chatOpened(t) }
         wasChatVisible = chatVisible
 
@@ -1140,8 +1154,10 @@ final class PetController: NSObject {
     }
 
     // The bubble above the pet, unless the chat is there: then beside it, on
-    // the side away from the chat. Nowhere clear: the pet comes in front of
-    // the chat while it talks.
+    // the side away from the chat. Nowhere clear: it stays put (behind the
+    // chat, like the pet). The pet comes in front of the chat only while
+    // it's held or thrown: popping over the chat to talk (or for a trick)
+    // and back under it looked like a glitch.
     private func placeBubble() {
         var front = false
         if let b = brain.bubble {
@@ -1168,9 +1184,6 @@ final class PetController: NSObject {
             // Keep the current place while it's clear, so it doesn't hop about.
             let chosen = clear(brain.bubbleSide) && (brain.bubbleSide == 0 || !clear(0)) ? brain.bubbleSide : (side ?? 0)
             if chosen != brain.bubbleSide { brain.bubbleSide = chosen }
-            // Once in front for this bubble, it stays there till the bubble
-            // ends (else it flips over and under the chat as it moves).
-            front = !chats.isEmpty && (side == nil || window.level != .floating)
         }
         // Held or thrown, it's in your hand: over the chat the whole time.
         if holding || flyTo != nil { front = true }
@@ -1178,7 +1191,7 @@ final class PetController: NSObject {
         if window.level != level {
             window.level = level
             // Back down: behind the chat again, where it usually is.
-            if !front, chat.panel.isVisible { window.order(.below, relativeTo: chat.panel.windowNumber) }
+            if !front { stayBehindChat() }
         }
     }
 
@@ -1868,8 +1881,13 @@ final class PetController: NSObject {
         }
         RunLoop.main.add(timer, forMode: .common)
     }
+    // Front to back, as the window server stacks them.
+    static func zIndex(_ number: Int) -> Int {
+        let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
+        return list.firstIndex { ($0[kCGWindowNumber as String] as? Int) == number } ?? 9999
+    }
     var debugState: String {
-        "mood=\(mood) act=\(act.map { "\($0.kind)" } ?? "-") fps=\(Int((1 / max(interval, 0.001)).rounded())) origin=\(window.frame.origin) home=\(home) lift=\(Int(pose.lift)) flip=\(String(format: "%.2f", pose.flip)) gum=\(String(format: "%.2f", pose.gum)) phones=\(String(format: "%.2f", pose.headphones)) bubble=\(brain.bubble?.text ?? "-") particles=\(brain.particles.map { "\($0.kind)" }.joined(separator: ",")) resting=\(resting) mouseStill=\(String(format: "%.1f", CACurrentMediaTime() - mouseMovedAt)) lean.v=\(Int(lean.v)) sprout.v=\(Int(sprout.v)) arms.v=\(Int(armL.v)),\(Int(armR.v)) squash.v=\(String(format: "%.3f", squash.v))"
+        "aboveChat=\(chat.panel.isVisible ? "\(Self.zIndex(window.windowNumber) < Self.zIndex(chat.panel.windowNumber))" : "-") mood=\(mood) act=\(act.map { "\($0.kind)" } ?? "-") fps=\(Int((1 / max(interval, 0.001)).rounded())) origin=\(window.frame.origin) home=\(home) lift=\(Int(pose.lift)) flip=\(String(format: "%.2f", pose.flip)) gum=\(String(format: "%.2f", pose.gum)) phones=\(String(format: "%.2f", pose.headphones)) bubble=\(brain.bubble?.text ?? "-") particles=\(brain.particles.map { "\($0.kind)" }.joined(separator: ",")) resting=\(resting) mouseStill=\(String(format: "%.1f", CACurrentMediaTime() - mouseMovedAt)) lean.v=\(Int(lean.v)) sprout.v=\(Int(sprout.v)) arms.v=\(Int(armL.v)),\(Int(armR.v)) squash.v=\(String(format: "%.3f", squash.v))"
     }
 
     // Brought back from Hide for a While (Settings).

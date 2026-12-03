@@ -22,6 +22,8 @@ struct MarkdownView: View {
     var highlights: [String] = []
 
     var body: some View {
+        // Read so a change of colors (Settings) restyles this answer.
+        let _ = ChatStyle.shared.version
         let blocks = id.map { MarkdownCache.shared.blocks(for: $0, text: text) } ?? parseBlocks(Substring(text)).blocks
         let groups = markdownGroups(blocks)
         VStack(alignment: .leading, spacing: 10) {
@@ -310,6 +312,7 @@ extension MDBlock {
         case .heading(let level, let s):
             let a = nsInline(s, size: level == 1 ? 19 : level == 2 ? 17 : 15, weight: .semibold)
             a.addAttribute(.paragraphStyle, value: paragraphStyle(spacing: 10, before: 4, lineSpacing: 0), range: NSRange(location: 0, length: a.length))
+            if let tint = ChatStyle.textTint { a.addAttribute(.foregroundColor, value: tint, range: NSRange(location: 0, length: a.length)) }
             return a
         case .list(let items):
             return listText(items)
@@ -319,7 +322,7 @@ extension MDBlock {
             a.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: NSRange(location: 0, length: a.length))
             let bar = NSTextBlock()
             bar.setWidth(3, type: .absoluteValueType, for: .border, edge: .minX)
-            bar.setBorderColor(NSColor.secondaryLabelColor.withAlphaComponent(0.5), for: .minX)
+            bar.setBorderColor(ChatStyle.textTint?.withAlphaComponent(0.7) ?? NSColor.secondaryLabelColor.withAlphaComponent(0.5), for: .minX)
             bar.setWidth(10, type: .absoluteValueType, for: .padding, edge: .minX)
             let p = paragraphStyle()
             p.textBlocks = [bar]
@@ -364,6 +367,14 @@ extension MDBlock {
                     .paragraphStyle: p,
                     .tapChatCode: info,
                 ]))
+            }
+            // Colored code (Settings → Appearance): its tokens, over the same
+            // text, once the block is finished (coloring it again on every
+            // update while it streams in cost ~30% more CPU).
+            if !open, !code.isEmpty, ChatStyle.storedCodeColors {
+                for (range, kind) in CodeScanner.tokens(code, language: language) where NSMaxRange(range) <= out.length {
+                    out.addAttribute(.foregroundColor, value: kind.color, range: range)
+                }
             }
             return out
         }
@@ -661,6 +672,7 @@ func nsInline(_ a: AttributedString, size: CGFloat, weight: NSFont.Weight = .reg
             continue
         }
         var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor]
+        if intent.contains(.code), let tint = ChatStyle.textTint { attrs[.foregroundColor] = tint }
         if let link = run.link { attrs[.link] = link }
         if intent.contains(.strikethrough) { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
         out.append(NSAttributedString(string: String(a[run.range].characters), attributes: attrs))
@@ -682,7 +694,7 @@ func listText(_ items: [MDListItem]) -> NSAttributedString {
         para.paragraphSpacing = 2
         let start = out.length
         out.append(NSAttributedString(string: "\t\(item.marker)\t", attributes: [
-            .font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.secondaryLabelColor]))
+            .font: NSFont.systemFont(ofSize: 14), .foregroundColor: ChatStyle.textTint ?? NSColor.secondaryLabelColor]))
         out.append(nsInline(item.text, size: 14))
         if n < items.count - 1 { out.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 14)])) }
         out.addAttribute(.paragraphStyle, value: para, range: NSRange(location: start, length: out.length - start))
@@ -756,7 +768,7 @@ struct SelectableText: NSViewRepresentable {
     // the whole text is replaced, not just its end.
     var restyle = 0
 
-    final class Coordinator { var restyle = 0 }
+    final class Coordinator { var restyle = 0; var colors = ChatStyle.shared.version }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSTextView {
@@ -789,7 +801,9 @@ struct SelectableText: NSViewRepresentable {
                 start = whole.location
             }
         }
-        if context.coordinator.restyle == restyle, start > 0,
+        // Colors changed (Settings): the same text in new colors, so all of it.
+        let colors = ChatStyle.shared.version
+        if context.coordinator.restyle == restyle, context.coordinator.colors == colors, start > 0,
            old.substring(to: start) == new.substring(to: start) {
             let tail = text.attributedSubstring(from: NSRange(location: start, length: new.length - start))
             if !storage.attributedSubstring(from: NSRange(location: start, length: old.length - start)).isEqual(to: tail) {
@@ -799,6 +813,7 @@ struct SelectableText: NSViewRepresentable {
             storage.setAttributedString(text)
         }
         context.coordinator.restyle = restyle
+        context.coordinator.colors = colors
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView tv: NSTextView, context: Context) -> CGSize? {
@@ -829,7 +844,9 @@ final class MDBlock: @unchecked Sendable {
         case math(String)
     }
     let kind: Kind
-    init(_ kind: Kind) { self.kind = kind }
+    // A code block whose closing ``` hasn't come yet (still streaming in).
+    var open = false
+    init(_ kind: Kind, open: Bool = false) { self.kind = kind; self.open = open }
     // In AppKit attributes (TextGroup), made on first use, on the main thread.
     lazy var ns: NSAttributedString = makeNS()
 
@@ -943,7 +960,7 @@ func parseBlocks(_ text: Substring) -> ParseResult {
                 let name = String(lang.dropFirst(5)).trimmingCharacters(in: .whitespaces)
                 blocks.append(MDBlock(.file(name, code.joined(separator: "\n"), i < lines.count)))
             } else {
-                blocks.append(MDBlock(.code(lang, code.joined(separator: "\n"))))
+                blocks.append(MDBlock(.code(lang, code.joined(separator: "\n")), open: i >= lines.count))
             }
             // Closed: final once the closing line is complete.
             if i < lines.count { checkpoint(after: i) }

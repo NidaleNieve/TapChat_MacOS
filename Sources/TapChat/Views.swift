@@ -459,6 +459,10 @@ struct Header: View {
             if !model.isSide, !model.showingHistory, !model.chat.messages.allSatisfy({ ($0.highlights ?? []).isEmpty }) {
                 HighlightsButton(model: model)
             }
+            if model.isSide {
+                // Whether this side chat knows the main chat (sent along, not shown).
+                SideContextButton(model: model)
+            }
             if !model.isSide {
                 // A little smaller than New Chat's: a whole rectangle looks bigger
                 // than the pencil's square at the same size. Opens or closes the side chat.
@@ -653,6 +657,27 @@ struct IconButton: View {
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
         .help(help)
+        .onHover { hovering = $0 }
+    }
+}
+
+// A side chat's "knows the main chat" switch: filled while it does.
+struct SideContextButton: View {
+    let model: ChatModel
+    @State private var hovering = false
+
+    var body: some View {
+        Button { model.knowsMain.toggle() } label: {
+            Image(systemName: model.knowsMain ? "link.circle.fill" : "link.circle")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(model.knowsMain ? Color.accentColor : .secondary)
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(Color.primary.opacity(hovering ? 0.08 : 0)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(model.knowsMain ? "Knows the main chat: it's sent along with your questions here (not shown, and nothing goes into the main chat). Click to ask without it."
+                              : "Doesn't know the main chat. Click to send it along with your questions here.")
         .onHover { hovering = $0 }
     }
 }
@@ -2248,11 +2273,14 @@ struct MessageRow: View {
                     ReplyChip(reply: r, onOpen: { model.goTo(r) }).frame(maxWidth: 480, alignment: .trailing)
                 }
                 if !message.text.isEmpty {
+                    // Set apart from the window: a stronger gray, or the color chosen (Settings → Appearance).
+                    let bubble = UserBubbleStyle.current
                     Text(highlighted(AttributedString(message.text), model.highlights(message)))
                         .font(.system(size: 14))
+                        .foregroundStyle(bubble.text ?? .primary)
                         .textSelection(.enabled)
                         .padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(RoundedRectangle(cornerRadius: 18).fill(Color.primary.opacity(0.08)))
+                        .background(RoundedRectangle(cornerRadius: 18).fill(bubble.fill))
                         .frame(maxWidth: 520, alignment: .trailing)
                 }
                 HStack(spacing: 2) {

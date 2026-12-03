@@ -39,6 +39,40 @@ enum DebugHooks {
             case "pet": delegate.pet?.debug(arg)
             case "pet-state": try? (delegate.pet?.debugState ?? "no pet").write(toFile: arg, atomically: true, encoding: .utf8)
             case "pet-snap": if let w = delegate.pet?.window { snapshot(w, to: arg) }
+            case "appearance": Settings.appearance = AppAppearance(rawValue: arg) ?? .system; Settings.appearance.apply()
+            // Chat colors: "color=blue", "solid=1", "code=0", "text=1".
+            case "style":
+                let kv = arg.split(separator: "=").map(String.init)
+                guard kv.count == 2 else { break }
+                switch kv[0] {
+                case "color": ChatStyle.shared.color = ChatColor(rawValue: kv[1]) ?? .gray
+                case "solid": ChatStyle.shared.solid = kv[1] == "1"
+                case "code": ChatStyle.shared.codeColors = kv[1] == "1"
+                case "text": ChatStyle.shared.colorfulText = kv[1] == "1"
+                default: break
+                }
+            // The side chat: opened and asked "<text>"; its model; its state.
+            case "side-send":
+                delegate.openSideChat("")
+                if let m = delegate.side?.model { m.draft = arg; m.send() }
+            case "snap-side": if let w = delegate.side?.panel { snapshot(w, to: arg) }
+            case "side-model": delegate.side?.model.select(model: arg)
+            case "side-knows": delegate.side?.model.knowsMain = arg == "1"
+            case "side-state":
+                let m = delegate.side?.model
+                let s = "messages=\(m?.chat.messages.count ?? -1) running=\(m?.isRunning ?? false) knowsMain=\(m?.knowsMain ?? false) temporary=\(m?.chat.isTemporary ?? false) last=\(m?.chat.messages.last.map { "\($0.role): \($0.text.prefix(300)) err=\($0.error ?? "-")" } ?? "-")"
+                try? s.write(toFile: arg, atomically: true, encoding: .utf8)
+            case "settings-probe":
+                guard let w = delegate.settingsWindow else { break }
+                func walk(_ v: NSView, _ d: Int) -> String {
+                    let name = String(describing: type(of: v))
+                    let extra = (v as? NSSegmentedControl).map { c in " segments=" + (0..<c.segmentCount).map { c.label(forSegment: $0) ?? "?" }.joined(separator: ",") } ?? ""
+                    return String(repeating: " ", count: d) + name + " \(Int(v.frame.width))x\(Int(v.frame.height))" + extra + "\n" + (d < 9 ? v.subviews.map { walk($0, d + 1) }.joined() : "")
+                }
+                var r = "toolbar=\(w.toolbar?.items.map { "\($0.label)" } ?? []) style=\(w.toolbarStyle.rawValue)\n"
+                if let frame = w.contentView?.superview { r += walk(frame, 0) }
+                try? r.write(toFile: arg, atomically: true, encoding: .utf8)
+            case "settings-tab": UserDefaults.standard.set(arg, forKey: "settingsTab")
             case "offline": Connectivity.debugOffline = arg == "on" ? true : arg == "off" ? false : nil
             case "pet-talk": PetTalk.current = PetTalk(rawValue: arg) ?? .normal
             // Customize: the sheet in an invisible window, pictured ("snap-customize:<png>"),
@@ -95,6 +129,40 @@ enum DebugHooks {
 
                     Check the forecast the night before and tell someone your route.
                     """, model: "sonnet", durationMs: 2800)]
+                ChatStore.shared.save(c)
+                model.history = ChatStore.shared.index
+            // A chat with code, headings, links and a quote, for looking at colors.
+            case "make-code-chat":
+                var c = Chat()
+                c.title = "Sorting a list"
+                c.messages = [Message(role: .user, text: "How do I sort a list of names in Python, ignoring case?"),
+                              Message(role: .assistant, text: """
+                    ## Sorting without case
+
+                    Use `sorted()` with a **key**, so "alice" and "Bob" sort together:
+
+                    ```python
+                    # Sort names, ignoring upper and lower case
+                    names = ["bob", "Alice", "carol", 42]
+                    def clean(xs: list) -> list[str]:
+                        return [x for x in xs if isinstance(x, str)]
+                    result = sorted(clean(names), key=str.lower, reverse=False)
+                    print(f"Sorted {len(result)} names: {result}")
+                    ```
+
+                    > Tip: `str.casefold` handles more languages than `str.lower`.
+
+                    In Swift it's similar:
+
+                    ```swift
+                    let names = ["bob", "Alice", "carol"]
+                    let sorted = names.sorted { $0.lowercased() < $1.lowercased() } // 3 names
+                    ```
+
+                    See the [Python docs](https://docs.python.org/3/howto/sorting.html) for more.
+                    """, model: "sonnet", durationMs: 2400),
+                              Message(role: .user, text: "Thanks! And for numbers?"),
+                              Message(role: .assistant, text: "Numbers sort as they are: `sorted([3, 1, 2])` gives `[1, 2, 3]`.", model: "sonnet")]
                 ChatStore.shared.save(c)
                 model.history = ChatStore.shared.index
             // A chat with a wide table, for looking at table layout.
@@ -336,6 +404,28 @@ enum DebugHooks {
             case "fake-send": model.simulateAnswer(Bench.answer(3) + "\n\n" + Bench.answer(5), chunk: 6, every: 0.04, likeSend: true) {}
             case "bench-chat": benchChat(delegate, arg)
             case "bench-stream": benchStream(delegate, arg)
+            // One long code block streamed in: "<chars>|<out.json>".
+            case "bench-code":
+                let parts = arg.split(separator: "|", maxSplits: 1).map(String.init)
+                let chars = Int(parts[0]) ?? 12000, out = parts.count > 1 ? parts[1] : "/dev/null"
+                var code = ""
+                var k = 0
+                while code.count < chars {
+                    code += "def step_\(k)(items: list[str], limit=\(k * 3)) -> dict:\n    # keep the first few, counted\n    seen = {\"name\": 'x', \"n\": \(k)}\n    for i, item in enumerate(items):\n        if i > limit: break\n        seen[item] = len(item) + 0x1F\n    return seen\n\n"
+                    k += 1
+                }
+                let text = "Here it is:\n\n```python\n" + code + "```\n"
+                let model = delegate.model, window = delegate.panel.panel
+                delegate.panel.show()
+                model.newChat(temporary: true)
+                Bench.settle(window)
+                let cpu0 = Bench.cpuSeconds(), t0 = DispatchTime.now().uptimeNanoseconds
+                model.simulateAnswer(text, chunk: 25, every: 0.025) {
+                    let wall: Double = Bench.ms(t0) / 1000
+                    let cpu: Double = Bench.cpuSeconds() - cpu0
+                    model.newChat()
+                    Bench.write(["chars": text.count, "wallSeconds": wall, "cpuSeconds": cpu], to: out)
+                }
             case "bench-attach": benchAttach(delegate, arg)
             case "search":
                 let parts = arg.split(separator: "|", maxSplits: 1).map(String.init)

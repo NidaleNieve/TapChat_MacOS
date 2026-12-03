@@ -17,6 +17,9 @@ struct RunRequest {
     // anything outside asks the user (RunEvent.approval). nil: no editing.
     var workDir: URL? = nil
     var canEdit: Bool { workDir != nil }
+    // A side chat that knows the main chat: that conversation, as background
+    // (sent, not shown in the side chat, and nothing goes into the main chat).
+    var mainChat: [Message] = []
 }
 
 struct RunError: Error {
@@ -298,6 +301,16 @@ func promptParts(_ req: RunRequest) -> [PromptPart] {
                 add("\n<file name=\"\(a.name)\"\(path)>\n\(extractText(a.url))\n</file>\n")
             }
         }
+    }
+    let main = req.mainChat.filter { $0.error == nil || $0.role == .user }
+    if !main.isEmpty {
+        add("<main_chat>\nThe user is asking in a side chat, opened next to their main chat with you. The main chat so far is below, as background: answer the side chat's question with it in mind, without repeating it or continuing it.\n")
+        for m in main {
+            add(m.role == .user ? "<user>\n" : "<assistant>\n")
+            addMessage(m)
+            add(m.role == .user ? "\n</user>\n" : "\n</assistant>\n")
+        }
+        add("</main_chat>\n\n")
     }
     let earlier = req.history.filter { $0.error == nil || $0.role == .user }
     if !earlier.isEmpty {

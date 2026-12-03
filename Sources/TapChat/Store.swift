@@ -186,6 +186,11 @@ enum Settings {
         get { d.bool(forKey: "pet") }
         set { d.set(newValue, forKey: "pet") }
     }
+    // New side chats see the main chat (as background, not shown): on unless turned off.
+    static var sideKnowsMain: Bool {
+        get { d.object(forKey: "sideKnowsMain") as? Bool ?? true }
+        set { d.set(newValue, forKey: "sideKnowsMain") }
+    }
     static var haptics: Bool {
         get { d.object(forKey: "haptics") as? Bool ?? true }
         set { d.set(newValue, forKey: "haptics") }

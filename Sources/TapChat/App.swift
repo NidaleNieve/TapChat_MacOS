@@ -362,6 +362,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let m = ChatModel(side: true)
             m.openSettings = { [weak self] in self?.showSettings() }
             m.openSetup = { [weak self] in self?.showSetup() }
+            m.mainMessages = { [weak self] in
+                guard let main = self?.model else { return [] }
+                return main.chat.messages.filter { $0.id != main.runningId }
+            }
             let s = PanelController(model: m, parent: panel)
             s.onDismiss = { [weak self] in self?.sideOpen = false }
             side = s
@@ -372,6 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         t.disablesAnimations = true
         withTransaction(t) {
             side.model.newChat()
+            side.model.knowsMain = Settings.sideKnowsMain
             side.model.draft = text.isEmpty ? "" : text + "\n"
         }
         sideOpen = true
@@ -477,6 +482,7 @@ struct SettingsView: View {
     @State private var petLibrary: [(id: String, name: String)] = []
     @State private var creatingPet = false
     @State private var customizingPet = false
+    @State private var sideKnowsMain = Settings.sideKnowsMain
     @State private var petTalk = PetTalk.current
     @State private var questionRail = Settings.questionRail
     @State private var questionSummaries = Settings.questionSummaries
@@ -556,7 +562,51 @@ struct SettingsView: View {
         }
     }
 
+    // Settings in tabs, each short (it had become one long list): General,
+    // Appearance, Chat, Pet and Advanced. The last tab shown opens again.
+    @AppStorage("settingsTab") private var tab = "general"
+
     var body: some View {
+        TabView(selection: $tab) {
+            general.tabItem { Label("General", systemImage: "gearshape") }.tag("general")
+            appearanceTab.tabItem { Label("Appearance", systemImage: "paintbrush") }.tag("appearance")
+            chatTab.tabItem { Label("Chat", systemImage: "bubble.left.and.text.bubble.right") }.tag("chat")
+            petTab.tabItem { Label("Pet", systemImage: "pawprint") }.tag("pet")
+            advanced.tabItem { Label("Advanced", systemImage: "wrench.and.screwdriver") }.tag("advanced")
+        }
+        .sheet(isPresented: $showMemories) { MemoriesSheet() }
+        .sheet(isPresented: $creatingPet) { CreatePetSheet() }
+        .sheet(isPresented: $customizingPet) {
+            PetCustomizeSheet(from: petLook) { id in
+                petLibrary = PetLook.library()
+                // Saved over the one in use: shown again (the pet notices).
+                if petLook == id { PetLook.selected = id } else { petLook = id }
+            }
+        }
+        // Always at the bottom, under the scrolling settings.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Divider()
+                HStack {
+                    Text("TapChat runs in the background so the shortcut always works.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Quit TapChat") { NSApp.terminate(nil) }
+                }
+                .padding(.horizontal, 20).padding(.vertical, 12)
+            }
+            // Solid: the settings scrolling under it don't show through.
+            .background(Color(nsColor: .windowBackgroundColor))
+        }
+        // Hidden for a while: opening Settings brings the pet back (whichever tab is shown).
+        .onAppear { petOn = Settings.pet; if petOn { onSettingsShown(); petLibrary = PetLook.library() } }
+        // A fixed height: each tab scrolls instead of growing past the screen.
+        .frame(width: 500, height: 560)
+    }
+
+    // MARK: Tabs
+
+    private var general: some View {
         Form {
             Section("Shortcuts") {
                 LabeledContent("Open TapChat") {
@@ -569,7 +619,7 @@ struct SettingsView: View {
                     Text(problem).font(.caption).foregroundStyle(.orange)
                 }
             }
-            Section("Chat") {
+            Section("Window") {
                 Picker("Open a new chat after", selection: $newChatAfter) {
                     Text("Never (keep the last chat)").tag(0)
                     Text("10 minutes").tag(10)
@@ -577,31 +627,45 @@ struct SettingsView: View {
                     Text("8 hours").tag(480)
                 }
                 .onChange(of: newChatAfter) { Settings.newChatAfter = newChatAfter }
+                Toggle("Open at login", isOn: $launchAtLogin)
+                    .onChange(of: launchAtLogin) {
+                        do {
+                            if launchAtLogin { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                        } catch {
+                            launchAtLogin = SMAppService.mainApp.status == .enabled
+                        }
+                        loginStatus = SMAppService.mainApp.status
+                    }
+                if loginStatus == .requiresApproval {
+                    HStack {
+                        Text("macOS needs your OK in Login Items.").font(.caption).foregroundStyle(.orange)
+                        Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }.controlSize(.small)
+                    }
+                }
+                Toggle("Show in Dock", isOn: $showInDock)
+                    .onChange(of: showInDock) { onDockChange(showInDock) }
+                Toggle("Show in menu bar", isOn: $showMenuBarIcon)
+                    .onChange(of: showMenuBarIcon) { onMenuBarChange(showMenuBarIcon) }
+                if !showMenuBarIcon {
+                    Text("To open Settings, hold Option (\(Image(systemName: "option"))) in the model menu.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            UpdateSettings()
+        }
+        .formStyle(.grouped)
+    }
+
+    private var appearanceTab: some View {
+        Form {
+            Section {
                 Picker("Appearance", selection: $appearance) {
                     ForEach(AppAppearance.allCases) { Text($0.title).tag($0) }
                 }
                 .onChange(of: appearance) { Settings.appearance = appearance; appearance.apply() }
-                Toggle("Show Extra High, Max and Ultra reasoning", isOn: $extraEfforts)
-                    .onChange(of: extraEfforts) { Settings.showExtraEfforts = extraEfforts; model.warmUp() }
-                Toggle("Show Fast speed in the reasoning menu", isOn: $showSpeed)
-                    .onChange(of: showSpeed) { Settings.showSpeed = showSpeed; model.warmUp() }
-                Toggle("Haptic feedback while answering", isOn: $haptics)
-                    .onChange(of: haptics) { Settings.haptics = haptics }
-                if haptics {
-                    // A sub-option of haptics: set in under it.
-                    HStack(spacing: 8) {
-                        Text("Intensity").padding(.leading, 18)
-                        Spacer()
-                        // A fixed width the row can't squeeze, labels close to its ends.
-                        HStack(spacing: 6) {
-                            Text("Light").font(.caption).foregroundStyle(.secondary)
-                            Slider(value: $hapticLevel, in: 0...2, step: 1).labelsHidden().frame(width: 110)
-                            Text("Strong").font(.caption).foregroundStyle(.secondary)
-                        }
-                        .fixedSize()
-                    }
-                    .onChange(of: hapticLevel) { Settings.hapticStrength = HapticStrength(rawValue: Int(hapticLevel)) ?? .medium }
-                }
+            }
+            ChatColorSettings()
+            Section("Feel") {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Show navigation dots")
@@ -626,6 +690,47 @@ struct SettingsView: View {
                     }
                     .onChange(of: questionSummaries) { Settings.questionSummaries = questionSummaries; model.questionSummaries = questionSummaries }
                 }
+                Toggle("Haptic feedback while answering", isOn: $haptics)
+                    .onChange(of: haptics) { Settings.haptics = haptics }
+                if haptics {
+                    // A sub-option of haptics: set in under it.
+                    HStack(spacing: 8) {
+                        Text("Intensity").padding(.leading, 18)
+                        Spacer()
+                        // A fixed width the row can't squeeze, labels close to its ends.
+                        HStack(spacing: 6) {
+                            Text("Light").font(.caption).foregroundStyle(.secondary)
+                            Slider(value: $hapticLevel, in: 0...2, step: 1).labelsHidden().frame(width: 110)
+                            Text("Strong").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .fixedSize()
+                    }
+                    .onChange(of: hapticLevel) { Settings.hapticStrength = HapticStrength(rawValue: Int(hapticLevel)) ?? .medium }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var chatTab: some View {
+        Form {
+            Section("Reasoning") {
+                Toggle("Show Extra High, Max and Ultra reasoning", isOn: $extraEfforts)
+                    .onChange(of: extraEfforts) { Settings.showExtraEfforts = extraEfforts; model.warmUp() }
+                Toggle("Show Fast speed in the reasoning menu", isOn: $showSpeed)
+                    .onChange(of: showSpeed) { Settings.showSpeed = showSpeed; model.warmUp() }
+            }
+            Section("Side chats") {
+                Toggle(isOn: $sideKnowsMain) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Side chats know the main chat")
+                        Text("Your questions in a side chat are answered with the main chat in mind. It isn't shown there, and nothing you ask goes into the main chat. The link button in a side chat turns it off for that one.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .onChange(of: sideKnowsMain) { Settings.sideKnowsMain = sideKnowsMain }
+            }
+            Section("Memory and privacy") {
                 // Memory: one row; what it remembers is under Edit.
                 // A plain Toggle (as the rows above), so its switch is the same size.
                 Toggle(isOn: $memoryOn) {
@@ -655,7 +760,7 @@ struct SettingsView: View {
                 }
                 .onChange(of: shareContext) { Settings.shareContext = shareContext }
             }
-            Section("System") {
+            Section("Files") {
                 // Turning it on goes through a warning first; off is at once.
                 Toggle(isOn: Binding(get: { fileEditing }, set: { on in
                     if on { confirmEditing = true } else { setFileEditing(false) }
@@ -681,29 +786,6 @@ struct SettingsView: View {
 
                         Read each request before allowing it, keep backups of anything important, and don't allow commands you don't understand.
                         """)
-                }
-                Toggle("Open at login", isOn: $launchAtLogin)
-                    .onChange(of: launchAtLogin) {
-                        do {
-                            if launchAtLogin { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-                        } catch {
-                            launchAtLogin = SMAppService.mainApp.status == .enabled
-                        }
-                        loginStatus = SMAppService.mainApp.status
-                    }
-                if loginStatus == .requiresApproval {
-                    HStack {
-                        Text("macOS needs your OK in Login Items.").font(.caption).foregroundStyle(.orange)
-                        Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }.controlSize(.small)
-                    }
-                }
-                Toggle("Show in Dock", isOn: $showInDock)
-                    .onChange(of: showInDock) { onDockChange(showInDock) }
-                Toggle("Show in menu bar", isOn: $showMenuBarIcon)
-                    .onChange(of: showMenuBarIcon) { onMenuBarChange(showMenuBarIcon) }
-                if !showMenuBarIcon {
-                    Text("To open Settings, hold Option (\(Image(systemName: "option"))) in the model menu.")
-                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             // Both connected: what happens when one runs out. One: its usage,
@@ -746,53 +828,12 @@ struct SettingsView: View {
                     }
                 }
             }
-            UpdateSettings()
-            Section("Command-line tools") {
-                // Only for connected providers (the other is connected through setup).
-                if model.connected?.contains(.claude) ?? true {
-                    toolRow("Claude", path: $claudePath, found: ClaudeRunner.shared.binary) { Settings.claudePath = $0 }
-                }
-                if model.connected?.contains(.codex) ?? true {
-                    toolRow("Codex", path: $codexPath, found: CodexRunner.shared.binary) { Settings.codexPath = $0 }
-                }
-                // One line: the check's result shows on its own button.
-                HStack {
-                    Button("Set Up…", action: onSetup)
-                    Button("Refresh Models") { ModelCatalog.shared.refresh() }
-                    Spacer()
-                    Button("Check for Updates") {
-                        checkingTools = true
-                        toolsStatus = ["Checking…"]
-                        ToolUpdates.update(force: true, progress: { toolsStatus = [$0] },
-                                           report: { toolsStatus = $0; checkingTools = false })
-                    }
-                    .disabled(checkingTools)
-                }
-                // What the check is doing, then what it did (stays until Settings closes).
-                if !toolsStatus.isEmpty {
-                    HStack(alignment: .top, spacing: 6) {
-                        if checkingTools { ProgressView().controlSize(.mini) }
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(toolsStatus, id: \.self) { Text($0) }
-                        }
-                    }
-                    .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Section("Other") {
-                // Plain rows (not LabeledContent or a labelled Toggle, which line
-                // the control up with the first line): the control centred on both lines.
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Onboarding")
-                        Text("Go through setup and the introduction again.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Replay Onboarding", action: onOnboarding)
-                }
-            }
-            // The pet: its own block, just under Other.
+        }
+        .formStyle(.grouped)
+    }
+
+    private var petTab: some View {
+        Form {
             Section {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -875,32 +916,57 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .sheet(isPresented: $showMemories) { MemoriesSheet() }
-        .sheet(isPresented: $creatingPet) { CreatePetSheet() }
-        .sheet(isPresented: $customizingPet) {
-            PetCustomizeSheet(from: petLook) { id in
-                petLibrary = PetLook.library()
-                // Saved over the one in use: shown again (the pet notices).
-                if petLook == id { PetLook.selected = id } else { petLook = id }
-            }
-        }
-        // Always at the bottom, under the scrolling settings.
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                Divider()
-                HStack {
-                    Text("TapChat runs in the background so the shortcut always works.")
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Quit TapChat") { NSApp.terminate(nil) }
+    }
+
+    private var advanced: some View {
+        Form {
+            Section("Command-line tools") {
+                // Only for connected providers (the other is connected through setup).
+                if model.connected?.contains(.claude) ?? true {
+                    toolRow("Claude", path: $claudePath, found: ClaudeRunner.shared.binary) { Settings.claudePath = $0 }
                 }
-                .padding(.horizontal, 20).padding(.vertical, 12)
+                if model.connected?.contains(.codex) ?? true {
+                    toolRow("Codex", path: $codexPath, found: CodexRunner.shared.binary) { Settings.codexPath = $0 }
+                }
+                // One line: the check's result shows on its own button.
+                HStack {
+                    Button("Set Up…", action: onSetup)
+                    Button("Refresh Models") { ModelCatalog.shared.refresh() }
+                    Spacer()
+                    Button("Check for Updates") {
+                        checkingTools = true
+                        toolsStatus = ["Checking…"]
+                        ToolUpdates.update(force: true, progress: { toolsStatus = [$0] },
+                                           report: { toolsStatus = $0; checkingTools = false })
+                    }
+                    .disabled(checkingTools)
+                }
+                // What the check is doing, then what it did (stays until Settings closes).
+                if !toolsStatus.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        if checkingTools { ProgressView().controlSize(.mini) }
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(toolsStatus, id: \.self) { Text($0) }
+                        }
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                }
             }
-            // Solid: the settings scrolling under it don't show through.
-            .background(Color(nsColor: .windowBackgroundColor))
+            Section("Other") {
+                // Plain rows (not LabeledContent or a labelled Toggle, which line
+                // the control up with the first line): the control centred on both lines.
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Onboarding")
+                        Text("Go through setup and the introduction again.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Replay Onboarding", action: onOnboarding)
+                }
+            }
         }
-        // A fixed height: the form scrolls instead of growing past the screen.
-        .frame(width: 460, height: 560)
+        .formStyle(.grouped)
     }
 }
 
