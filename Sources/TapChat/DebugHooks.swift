@@ -23,6 +23,8 @@ enum DebugHooks {
             case "toggle": delegate.panel.toggle()
             case "toggle-history": delegate.panel.toggleHistory()
             case "open-first": if let first = model.history.first { model.open(first.id) }
+            case "open": if let id = UUID(uuidString: arg) { model.open(id) }
+            case "attach": model.attach(urls: arg.split(separator: "|").map { URL(fileURLWithPath: String($0)) })
             case "quit": NSApp.terminate(nil)
             case "new": model.newChat()
             case "temp": model.newChat(temporary: true)
@@ -37,6 +39,7 @@ enum DebugHooks {
             case "pet": delegate.pet?.debug(arg)
             case "pet-state": try? (delegate.pet?.debugState ?? "no pet").write(toFile: arg, atomically: true, encoding: .utf8)
             case "pet-snap": if let w = delegate.pet?.window { snapshot(w, to: arg) }
+            case "offline": Connectivity.debugOffline = arg == "on" ? true : arg == "off" ? false : nil
             case "pet-talk": PetTalk.current = PetTalk(rawValue: arg) ?? .normal
             // Customize: the sheet in an invisible window, pictured ("snap-customize:<png>"),
             // and a pet made the way it saves one, saved, checked and picked ("customize-save:<report>").
@@ -339,7 +342,7 @@ enum DebugHooks {
                 let out = ChatStore.shared.search(parts.count > 1 ? parts[1] : "").map { "\($0.summary.title) — \($0.snippet ?? "(title)")" }
                 try? out.joined(separator: "\n").write(toFile: parts[0], atomically: true, encoding: .utf8)
             case "state":
-                let s = "layout=\(model.layout) messages=\(model.chat.messages.count) running=\(model.isRunning) temp=\(model.chat.isTemporary) frame=\(delegate.panel.panel.frame) glass=\(model.glassHeight) canvas=\(model.canvasHeight) through=\(delegate.panel.panel.ignoresMouseEvents) effort=\(model.effort) reveal=\(model.revealId != nil) bar=\(model.barHeight) focus=\(delegate.panel.panel.firstResponder.map { String(describing: type(of: $0)) } ?? "none") login=\(SMAppService.mainApp.status.rawValue) visible=\(delegate.panel.panel.isVisible) history=\(model.showingHistory) draft=\(model.draft.debugDescription) editing=\(model.edits.count) chat=\(model.chat.id.uuidString.prefix(8)) hotkeyProblem=\(model.hotkeyProblem ?? "none") last=\(model.chat.messages.last.map { "\($0.role):\($0.text.prefix(80)) err=\($0.error ?? "-")" } ?? "-")"
+                let s = "layout=\(model.layout) messages=\(model.chat.messages.count) running=\(model.isRunning) temp=\(model.chat.isTemporary) frame=\(delegate.panel.panel.frame) glass=\(model.glassHeight) canvas=\(model.canvasHeight) through=\(delegate.panel.panel.ignoresMouseEvents) effort=\(model.effort) reveal=\(model.revealId != nil) bar=\(model.barHeight) focus=\(delegate.panel.panel.firstResponder.map { String(describing: type(of: $0)) } ?? "none") login=\(SMAppService.mainApp.status.rawValue) visible=\(delegate.panel.panel.isVisible) history=\(model.showingHistory) draft=\(model.draft.debugDescription) editing=\(model.edits.count) chat=\(model.chat.id.uuidString.prefix(8)) hotkeyProblem=\(model.hotkeyProblem ?? "none") banner=\(model.banner ?? "-") warns=\(model.bannerWarns) attachments=\(model.draftAttachments.map { "\($0.kind):\($0.path)" }) historyCount=\(model.history.count) status=\(model.status ?? "-") last=\(model.chat.messages.last.map { "\($0.role):\($0.text.prefix(80)) err=\($0.error ?? "-")" } ?? "-")"
                 try? s.write(toFile: arg, atomically: true, encoding: .utf8)
             default: break
             }

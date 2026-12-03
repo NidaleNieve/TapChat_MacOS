@@ -93,9 +93,12 @@ final class ChatModel {
     var dropZone = false
     // A brief confirmation in the header ("Forked").
     var banner: String?
+    // The banner is a problem, not a confirmation.
+    var bannerWarns = false
     // The assistant message being written, and what the model is doing.
     var runningId: UUID?
     var status: String?
+    static let offlineStatus = "Offline: waiting for the connection…"
     // What the running answer wants to do, waiting for the user (file editing).
     var approval: Approval?
     // More asked for while one waits (steps asked at once): each in turn.
@@ -189,6 +192,19 @@ final class ChatModel {
         isSide = side
         if side { replyBoxNote = "" }
         for p in [Provider.claude, .codex] { usage[p] = Settings.usage(p) }
+        // The connection lost while an answer is coming: said, instead of a
+        // silent wait while the tool retries (it ends on its own if it never comes back).
+        NotificationCenter.default.addObserver(forName: Connectivity.changed, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.isRunning else { return }
+            if Connectivity.offline { self.status = Self.offlineStatus } else if self.status == Self.offlineStatus { self.status = nil }
+        }
+        if !side {
+            ChatStore.shared.onSaveFailure = { [weak self] why in
+                // (The system's own words, often confusing, go to the log.)
+                _ = why
+                self?.flash("Couldn't save chats to disk. Check it has free space.", warning: true)
+            }
+        }
         if side {
             var c = Chat()
             c.isTemporary = true
@@ -564,8 +580,14 @@ final class ChatModel {
 
     func open(_ id: UUID) {
         guard let saved = ChatStore.shared.load(id) else {
-            ChatStore.shared.delete(id)
-            history = ChatStore.shared.index
+            // Gone from disk: off the list. There but unreadable (damaged, or
+            // saved by a newer TapChat): kept as it is, never deleted for it.
+            if ChatStore.shared.exists(id) {
+                flash("Couldn't read this chat. It's kept on disk.", warning: true)
+            } else {
+                ChatStore.shared.delete(id)
+                history = ChatStore.shared.index
+            }
             return
         }
         Settings.lastChatId = id
@@ -634,13 +656,15 @@ final class ChatModel {
         warmUp()
     }
 
-    func flash(_ text: String) {
+    func flash(_ text: String, warning: Bool = false) {
         banner = text
+        bannerWarns = warning
         bannerClear?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.banner = nil }
         bannerClear = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
-        Haptics.confirm()
+        // A problem stays long enough to read.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (warning ? 4.5 : 1.8), execute: work)
+        if !warning { Haptics.confirm() }
     }
 
     // MARK: Attachments
@@ -648,8 +672,14 @@ final class ChatModel {
     // `toEdit`: the message whose edit box gets them; nil: the composer.
     func attach(urls: [URL], toEdit: UUID? = nil) {
         let folder = Paths.folder(for: chat)
-        attach(Attachments.importFiles(urls, into: folder), toEdit: toEdit)
+        let added = Attachments.importFiles(urls, into: folder)
+        attach(added, toEdit: toEdit)
         onDropped?()
+        // Any that couldn't be added (unreadable, gone, no room): said, not just missing.
+        let failed = urls.count - added.count
+        if failed > 0 {
+            flash(failed == 1 && urls.count == 1 ? "Couldn't attach \(urls[0].lastPathComponent)" : "Couldn't attach \(failed) of the files", warning: true)
+        }
     }
 
     func attach(_ list: [Attachment], toEdit: UUID? = nil) {
@@ -725,10 +755,13 @@ final class ChatModel {
     private func adopt(_ list: [Attachment], into target: Chat) -> [Attachment] {
         let folder = Paths.folder(for: target)
         return list.map { a in
-            guard a.kind != .folder, !a.path.hasPrefix(folder.path) else { return a }
+            // (A file used where it is, outside TapChat's folders, stays there.)
+            guard a.kind != .folder, !a.path.hasPrefix(folder.path),
+                  a.path.hasPrefix(Paths.chats.path) || a.path.hasPrefix(Paths.temporary.path) else { return a }
             let dest = folder.appendingPathComponent(a.url.lastPathComponent)
             if !FileManager.default.fileExists(atPath: dest.path) {
-                try? FileManager.default.copyItem(at: a.url, to: dest)
+                // Not copied (no room, say): it keeps pointing at the original, not at nothing.
+                guard (try? FileManager.default.copyItem(at: a.url, to: dest)) != nil else { return a }
             }
             var copy = a
             copy.path = dest.path

@@ -45,14 +45,27 @@ enum Connectivity {
         guard !started else { return }
         started = true
         monitor.pathUpdateHandler = { path in
-            lock.lock(); satisfied = path.status == .satisfied; lock.unlock()
+            lock.lock()
+            let was = satisfied
+            satisfied = path.status == .satisfied
+            let now = satisfied
+            lock.unlock()
+            if was != now { DispatchQueue.main.async { NotificationCenter.default.post(name: changed, object: nil) } }
         }
         monitor.start(queue: DispatchQueue(label: "connectivity", qos: .utility))
     }
 
+    // Posted on the main queue when the connection goes or comes back.
+    static let changed = Notification.Name("TapChatConnectivityChanged")
+
     // Known to be offline (unknown counts as online).
     static var offline: Bool {
         lock.lock(); defer { lock.unlock() }
-        return started && !satisfied
+        return debugOffline ?? (started && !satisfied)
+    }
+
+    // DebugHooks: as if offline (true), online (false), or as it is (nil).
+    nonisolated(unsafe) static var debugOffline: Bool? {
+        didSet { NotificationCenter.default.post(name: changed, object: nil) }
     }
 }

@@ -8,7 +8,13 @@ final class LineProcess {
     private let output = Pipe()
     private let errors = Pipe()
     private var buffer = Data()
+    // Where to look for the next newline (what's before it has none).
+    private var scanned = 0
     private var stderrData = Data()
+    // Writes to the CLI, in order, off the main thread: a big prompt (images,
+    // long files) no longer holds up the window while the CLI takes it in,
+    // and a CLI that stops reading can't freeze the app.
+    private let writes = DispatchQueue(label: "TapChat.stdin", qos: .userInitiated)
     private var outputClosed = false
     private var exitCode: Int32?
     private var finished = false
@@ -39,7 +45,11 @@ final class LineProcess {
         errors.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             DispatchQueue.main.async {
-                if data.isEmpty { handle.readabilityHandler = nil } else { self?.stderrData.append(data) }
+                guard let self else { return }
+                if data.isEmpty { handle.readabilityHandler = nil; return }
+                self.stderrData.append(data)
+                // Only the end is ever shown: a chatty CLI can't fill memory.
+                if self.stderrData.count > 128 << 10 { self.stderrData = Data(self.stderrData.suffix(64 << 10)) }
             }
         }
         process.terminationHandler = { [weak self] p in
@@ -62,11 +72,18 @@ final class LineProcess {
             return
         }
         buffer.append(data)
-        while let nl = buffer.firstIndex(of: 0x0A) {
-            let lineData = buffer[buffer.startIndex..<nl]
-            buffer.removeSubrange(buffer.startIndex...nl)
-            if let line = String(data: lineData, encoding: .utf8), !line.isEmpty { onLine?(line) }
+        // Each line handed on as it completes; the buffer trimmed once per
+        // chunk, and searched only where it hasn't been (a long line coming
+        // in many pieces, or many lines at once, was slow to split).
+        var start = buffer.startIndex
+        var from = buffer.index(buffer.startIndex, offsetBy: min(scanned, buffer.count))
+        while let nl = buffer[from...].firstIndex(of: 0x0A) {
+            if let line = String(data: buffer[start..<nl], encoding: .utf8), !line.isEmpty { onLine?(line) }
+            start = buffer.index(after: nl)
+            from = start
         }
+        if start > buffer.startIndex { buffer.removeSubrange(buffer.startIndex..<start) }
+        scanned = buffer.count
     }
 
     private func finishIfDone() {
@@ -80,7 +97,8 @@ final class LineProcess {
 
     func write(_ line: String) {
         guard process.isRunning, let data = (line + "\n").data(using: .utf8) else { return }
-        try? input.fileHandleForWriting.write(contentsOf: data)
+        let handle = input.fileHandleForWriting
+        writes.async { try? handle.write(contentsOf: data) }
     }
 
     func writeJSON(_ object: [String: Any]) {
@@ -89,7 +107,11 @@ final class LineProcess {
         write(s)
     }
 
-    func closeInput() { try? input.fileHandleForWriting.close() }
+    // After whatever was written before it.
+    func closeInput() {
+        let handle = input.fileHandleForWriting
+        writes.async { try? handle.close() }
+    }
 
     func interrupt() { if process.isRunning { process.interrupt() } }
 

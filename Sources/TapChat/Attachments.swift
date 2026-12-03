@@ -26,6 +26,12 @@ enum Attachments {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return nil }
         if isDir.boolValue { return Attachment(name: url.lastPathComponent, kind: .folder, path: url.standardizedFileURL.path) }
+        guard FileManager.default.isReadableFile(atPath: url.path) else { return nil }
+        // A very large file (a video, a disk image): used where it is, not
+        // copied (that froze the window and doubled it on disk); the model
+        // only gets the start of a file anyway.
+        let size = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+        if size > 100 << 20 { return Attachment(name: url.lastPathComponent, kind: .file, path: url.standardizedFileURL.path) }
         let dest = folder.appendingPathComponent("\(UUID().uuidString.prefix(8))-\(url.lastPathComponent)")
         do { try FileManager.default.copyItem(at: url, to: dest) } catch { return nil }
         return Attachment(name: url.lastPathComponent, kind: .file, path: dest.path)
@@ -220,22 +226,54 @@ enum Thumbnails {
     }
 }
 
-// The text the model gets for a file attachment.
+// The text the model gets for a file attachment. Every answer sends the
+// whole chat again, so it's kept (until the file changes) instead of read and
+// parsed again each time; and of a plain file only the start that can be sent
+// is read, not all of it (a 2 GB file was read whole, on every question).
 func extractText(_ url: URL) -> String {
+    let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+    let size = (attrs?[.size] as? NSNumber)?.int64Value ?? -1
+    let stamp = "\(size)|\((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+    if let hit = ExtractedText.cache.object(forKey: url.path as NSString), hit.stamp == stamp { return hit.text }
+    let text = readText(url)
+    ExtractedText.cache.setObject(ExtractedText(stamp: stamp, text: text), forKey: url.path as NSString, cost: text.utf8.count)
+    return text
+}
+
+private final class ExtractedText {
+    let stamp: String, text: String
+    init(stamp: String, text: String) { self.stamp = stamp; self.text = text }
+    nonisolated(unsafe) static let cache: NSCache<NSString, ExtractedText> = {
+        let c = NSCache<NSString, ExtractedText>()
+        c.totalCostLimit = 24 << 20
+        return c
+    }()
+}
+
+private func readText(_ url: URL) -> String {
     let limit = 200_000
     var text: String?
+    var cut = false
     let ext = url.pathExtension.lowercased()
     if ext == "pdf" {
         text = PDFDocument(url: url)?.string
     } else if ["rtf", "rtfd", "doc", "docx", "odt", "html", "htm", "webarchive", "wordml"].contains(ext) {
         text = (try? NSAttributedString(url: url, options: [:], documentAttributes: nil))?.string
     }
-    if text == nil, let data = try? Data(contentsOf: url) {
+    // At most 4 bytes a character: this much always holds the part that's sent.
+    if text == nil, let handle = try? FileHandle(forReadingFrom: url) {
+        defer { try? handle.close() }
+        var data = (try? handle.read(upToCount: limit * 4 + 4)) ?? Data()
+        cut = (try? handle.read(upToCount: 1))?.isEmpty == false
         if data.prefix(8000).contains(0) {
             return "(Binary file; its contents can't be read as text.)"
         }
-        text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
+        // Cut short mid-character: back to the last whole one.
+        var utf8 = String(data: data, encoding: .utf8)
+        var trim = 0
+        while utf8 == nil, cut, trim < 3, !data.isEmpty { data.removeLast(); trim += 1; utf8 = String(data: data, encoding: .utf8) }
+        text = utf8 ?? String(data: data, encoding: .isoLatin1)
     }
     guard let text, !text.isEmpty else { return "(No text could be read from this file.)" }
-    return text.count > limit ? String(text.prefix(limit)) + "\n…(truncated)" : text
+    return text.count > limit || cut ? String(text.prefix(limit)) + "\n…(truncated)" : text
 }

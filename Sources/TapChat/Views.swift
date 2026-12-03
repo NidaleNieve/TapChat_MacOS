@@ -432,9 +432,10 @@ struct Header: View {
                 IconButton(symbol: "chevron.left", help: "Back to History") { model.backToHistory() }
             }
             if let banner = model.banner {
-                Label(banner, systemImage: "checkmark.circle.fill")
+                Label(banner, systemImage: model.bannerWarns ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(model.bannerWarns ? Color.orange : Color.accentColor)
+                    .lineLimit(1)
                     .padding(.leading, 6)
                     .transition(.opacity.combined(with: .scale(scale: 0.95)))
             } else {
@@ -872,8 +873,8 @@ struct ComposerBox: View {
         HStack(spacing: 2) {
             if editing == nil {
                 if let banner = model.banner, model.layout != .expanded {
-                    Label(banner, systemImage: "checkmark.circle.fill").font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Color.accentColor).lineLimit(1).padding(.trailing, 4)
+                    Label(banner, systemImage: model.bannerWarns ? "exclamationmark.triangle.fill" : "checkmark.circle.fill").font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(model.bannerWarns ? Color.orange : Color.accentColor).lineLimit(1).padding(.trailing, 4)
                 }
                 // Not in a side chat: the main chat shows it.
                 if !model.isSide { UsageBadge(model: model) }

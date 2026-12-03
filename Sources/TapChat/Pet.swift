@@ -991,9 +991,11 @@ final class PetController: NSObject {
             setMood(.flying)
             if speed > 900 { say(line("throw", ["wheeeee!", "yeet!", "aaaaa!", "zoom!", "whooosh", "to infinity! 🚀"]), for: 1.2) }
         } else {
-            // Let go in place: a little drop.
-            window.setFrameOrigin(NSPoint(x: o.x, y: o.y - 10))
-            pose.lift = 10
+            // Let go in place: a little drop (none below the floor: let go on
+            // the bottom edge, it used to sink 10 pt further each time).
+            let drop = min(10, max(0, o.y - (edges(for: screen)?.bottom ?? o.y - 10)))
+            window.setFrameOrigin(NSPoint(x: o.x, y: o.y - drop))
+            pose.lift = drop
             liftV = 0
             landed(shaken: shaken)
         }

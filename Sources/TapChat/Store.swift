@@ -265,6 +265,31 @@ final class ChatStore {
             index = list
         }
         cleanUp()
+        relist()
+    }
+
+    // Chats on disk that History doesn't list: TapChat stopped between
+    // saving a chat and saving the list (a crash, a forced quit, the Mac
+    // losing power), or the list itself was lost. Listed again, so they
+    // don't stay saved but out of sight for good. Only those are read.
+    private func relist() {
+        let listed = Set(index.map(\.id))
+        var found: [ChatSummary] = []
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: Paths.chats.path)) ?? [] {
+            guard let id = UUID(uuidString: name), !listed.contains(id), id != Settings.newChatId,
+                  let data = try? Data(contentsOf: Paths.chats.appendingPathComponent(name).appendingPathComponent("chat.json")),
+                  let chat = try? JSONDecoder().decode(Chat.self, from: data), chat.id == id, !chat.messages.isEmpty else { continue }
+            found.append(ChatSummary(id: chat.id, title: chat.title, updatedAt: chat.updatedAt, parentId: chat.parentId))
+        }
+        guard !found.isEmpty else { return }
+        index += found
+        index.sort { $0.updatedAt > $1.updatedAt }
+        writeIndex()
+    }
+
+    // Its file is there (whether or not it can be read).
+    func exists(_ id: UUID) -> Bool {
+        FileManager.default.fileExists(atPath: Paths.chats.appendingPathComponent(id.uuidString).appendingPathComponent("chat.json").path)
     }
 
     // The last few chats opened or saved, decoded: going back to one skips
@@ -292,8 +317,8 @@ final class ChatStore {
         let url = Paths.folder(for: chat).appendingPathComponent("chat.json")
         // Encoded and written off the main thread, in order (a long chat took
         // milliseconds, right when an answer starts or ends).
-        writer.async {
-            if let data = try? JSONEncoder().encode(chat) { try? data.write(to: url, options: .atomic) }
+        writer.async { [weak self] in
+            do { try JSONEncoder().encode(chat).write(to: url, options: .atomic) } catch { self?.failed(error) }
         }
         remember(chat)
         contents[chat.id] = nil
@@ -361,8 +386,21 @@ final class ChatStore {
 
     private func writeIndex() {
         let index = index, url = indexURL
-        writer.async {
-            if let data = try? JSONEncoder().encode(index) { try? data.write(to: url, options: .atomic) }
+        writer.async { [weak self] in
+            do { try JSONEncoder().encode(index).write(to: url, options: .atomic) } catch { self?.failed(error) }
+        }
+    }
+
+    // A save that failed (the disk full, say): said once a minute at most,
+    // instead of chats quietly not being kept.
+    var onSaveFailure: ((String) -> Void)?
+    private var lastFailure: Date = .distantPast
+    private func failed(_ error: Error) {
+        log("save failed: \(error)")
+        DispatchQueue.main.async { [self] in
+            guard Date().timeIntervalSince(lastFailure) > 60 else { return }
+            lastFailure = Date()
+            onSaveFailure?(error.localizedDescription)
         }
     }
 
