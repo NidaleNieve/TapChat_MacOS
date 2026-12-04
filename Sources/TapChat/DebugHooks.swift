@@ -49,6 +49,8 @@ enum DebugHooks {
                 case "solid": ChatStyle.shared.solid = kv[1] == "1"
                 case "code": ChatStyle.shared.codeColors = kv[1] == "1"
                 case "text": ChatStyle.shared.colorfulText = kv[1] == "1"
+                case "bg": ChatStyle.shared.background = ChatBackground(rawValue: kv[1]) ?? .standard
+                case "contrast": ChatStyle.shared.moreContrast = kv[1] == "1"
                 default: break
                 }
             // The side chat: opened and asked "<text>"; its model; its state.

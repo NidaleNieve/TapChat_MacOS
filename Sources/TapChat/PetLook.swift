@@ -343,6 +343,36 @@ struct PetLook: Equatable {
 
 struct PetImportError: Error { let problems: [String] }
 
+// How often the pet does things on its own (Settings → Pet → Tricks): its
+// tricks and scenes come this much more or less often (a pet's own
+// liveliness, from its look, on top).
+enum PetPace: String, CaseIterable {
+    case rarely, sometimes, normal, often, lots
+
+    static var current: PetPace {
+        get { UserDefaults.standard.string(forKey: "petPace").flatMap(PetPace.init) ?? .normal }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "petPace") }
+    }
+    var factor: Double {
+        switch self {
+        case .rarely: 0.35
+        case .sometimes: 0.65
+        case .normal: 1
+        case .often: 1.6
+        case .lots: 2.5
+        }
+    }
+    var title: String {
+        switch self {
+        case .rarely: "Rarely"
+        case .sometimes: "Sometimes"
+        case .normal: "Normal"
+        case .often: "Often"
+        case .lots: "A lot"
+        }
+    }
+}
+
 // How much the pet talks (Settings → Pet → Talk): the least time between two
 // of its optional remarks. Off: no speech bubbles at all.
 enum PetTalk: String, CaseIterable {

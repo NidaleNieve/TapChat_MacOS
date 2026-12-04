@@ -484,6 +484,7 @@ struct SettingsView: View {
     @State private var customizingPet = false
     @State private var sideKnowsMain = Settings.sideKnowsMain
     @State private var petTalk = PetTalk.current
+    @State private var petPace = PetPace.current
     @State private var questionRail = Settings.questionRail
     @State private var questionSummaries = Settings.questionSummaries
     @State private var showMemories = false
@@ -565,14 +566,31 @@ struct SettingsView: View {
     // Settings in tabs, each short (it had become one long list): General,
     // Appearance, Chat, Pet and Advanced. The last tab shown opens again.
     @AppStorage("settingsTab") private var tab = "general"
+    private static let tabs: [(id: String, title: String, symbol: String)] = [
+        ("general", "General", "gearshape"), ("appearance", "Appearance", "paintbrush"),
+        ("chat", "Chat", "bubble.left.and.text.bubble.right"), ("pet", "Pet", "pawprint"),
+        ("advanced", "Advanced", "wrench.and.screwdriver"),
+    ]
 
     var body: some View {
-        TabView(selection: $tab) {
-            general.tabItem { Label("General", systemImage: "gearshape") }.tag("general")
-            appearanceTab.tabItem { Label("Appearance", systemImage: "paintbrush") }.tag("appearance")
-            chatTab.tabItem { Label("Chat", systemImage: "bubble.left.and.text.bubble.right") }.tag("chat")
-            petTab.tabItem { Label("Pet", systemImage: "pawprint") }.tag("pet")
-            advanced.tabItem { Label("Advanced", systemImage: "wrench.and.screwdriver") }.tag("advanced")
+        // The tabs across the top, always in view (as a window toolbar they
+        // ended up folded away behind a » button).
+        VStack(spacing: 0) {
+            HStack(spacing: 2) {
+                ForEach(Self.tabs, id: \.id) { t in
+                    SettingsTabButton(title: t.title, symbol: t.symbol, selected: tab == t.id) { tab = t.id }
+                }
+            }
+            .padding(.top, 6).padding(.bottom, 6)
+            .frame(maxWidth: .infinity)
+            Divider()
+            switch tab {
+            case "appearance": appearanceTab
+            case "chat": chatTab
+            case "pet": petTab
+            case "advanced": advanced
+            default: general
+            }
         }
         .sheet(isPresented: $showMemories) { MemoriesSheet() }
         .sheet(isPresented: $creatingPet) { CreatePetSheet() }
@@ -658,13 +676,13 @@ struct SettingsView: View {
 
     private var appearanceTab: some View {
         Form {
-            Section {
-                Picker("Appearance", selection: $appearance) {
+            Section("Mode") {
+                Picker("Light or dark", selection: $appearance) {
                     ForEach(AppAppearance.allCases) { Text($0.title).tag($0) }
                 }
+                .pickerStyle(.segmented)
                 .onChange(of: appearance) { Settings.appearance = appearance; appearance.apply() }
             }
-            ChatColorSettings()
             Section("Feel") {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -708,6 +726,8 @@ struct SettingsView: View {
                     .onChange(of: hapticLevel) { Settings.hapticStrength = HapticStrength(rawValue: Int(hapticLevel)) ?? .medium }
                 }
             }
+            ChatBackgroundSettings()
+            ChatColorSettings()
         }
         .formStyle(.grouped)
     }
@@ -724,7 +744,7 @@ struct SettingsView: View {
                 Toggle(isOn: $sideKnowsMain) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Side chats know the main chat")
-                        Text("Your questions in a side chat are answered with the main chat in mind. It isn't shown there, and nothing you ask goes into the main chat. The link button in a side chat turns it off for that one.")
+                        Text("Your questions in a side chat are answered with the main chat in mind. It isn't shown there, and nothing you ask goes into the main chat. A side chat can still turn it off for itself: click “Sees main chat” at its top.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -912,6 +932,20 @@ struct SettingsView: View {
                         .fixedSize()
                         .onChange(of: petTalk) { PetTalk.current = petTalk }
                     }
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Tricks")
+                            Text("How often it does things on its own: tricks, games, little walks.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Picker("Tricks", selection: $petPace) {
+                            ForEach(PetPace.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        .onChange(of: petPace) { PetPace.current = petPace }
+                    }
                 }
             }
         }
@@ -967,6 +1001,31 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+// One of Settings' tabs: an icon over its name, the chosen one highlighted.
+struct SettingsTabButton: View {
+    let title: String
+    let symbol: String
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: symbol).font(.system(size: 17, weight: .regular)).frame(height: 21)
+                Text(title).font(.system(size: 11))
+            }
+            .frame(width: 78, height: 48)
+            .foregroundStyle(selected ? Color.accentColor : .secondary)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(selected ? 0.08 : hovering ? 0.04 : 0)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 }
 

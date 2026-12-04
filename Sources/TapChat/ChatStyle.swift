@@ -1,37 +1,90 @@
 import AppKit
 import SwiftUI
 
-// How the chat is colored (Settings → Appearance → Colors): your messages'
-// color, colored code, and colored headings, inline code and quotes. All but
-// the stronger gray of your messages are choices, easy to turn off again.
+// How the chat looks (Settings → Appearance): its background, more
+// contrast, your messages' color, colored code, and a soft tint on headings.
+// The defaults are the plain look; everything else is a choice, easy to turn
+// off again.
 //
 // Read from any thread (answers are parsed in the background), so the values
 // live in UserDefaults; `ChatStyle.shared.version` changes when they do, which
 // redraws the chat (MarkdownView reads it), with answers styled again.
-enum ChatColor: String, CaseIterable, Identifiable {
-    case gray, accent, blue, indigo, purple, pink, orange, green, teal
-    var id: String { rawValue }
 
-    var title: String {
-        switch self {
-        case .gray: "Gray"
-        case .accent: "System Accent"
-        default: rawValue.capitalized
-        }
+// A color in light and dark.
+func dynamicColor(_ light: UInt32, _ dark: UInt32, alpha: CGFloat = 1) -> NSColor {
+    func c(_ v: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255, blue: CGFloat(v & 0xFF) / 255, alpha: alpha)
     }
+    let l = c(light), d = c(dark)
+    return NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? d : l }
+}
+
+// Your messages' color: muted tones, not the system's bright ones.
+enum ChatColor: String, CaseIterable, Identifiable {
+    case gray, blue, indigo, purple, pink, orange, green, teal
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
 
     // nil for gray (no color).
     var nsColor: NSColor? {
         switch self {
         case .gray: nil
-        case .accent: .controlAccentColor
-        case .blue: .systemBlue
-        case .purple: .systemPurple
-        case .pink: .systemPink
-        case .indigo: .systemIndigo
-        case .orange: .systemOrange
-        case .green: .systemGreen
-        case .teal: .systemTeal
+        case .blue: dynamicColor(0x5A82C2, 0x6C90CC)
+        case .indigo: dynamicColor(0x6D6CBA, 0x7F7ECB)
+        case .purple: dynamicColor(0x8E6DB4, 0x9C80C2)
+        case .pink: dynamicColor(0xBC7395, 0xC786A3)
+        case .orange: dynamicColor(0xC08552, 0xCC9564)
+        case .green: dynamicColor(0x5B9369, 0x6DA47B)
+        case .teal: dynamicColor(0x4F8F97, 0x62A0A8)
+        }
+    }
+}
+
+// The chat's background: the default gray glass, or a tinted one, each with
+// answer text in a matching tone (so the contrast stays right).
+enum ChatBackground: String, CaseIterable, Identifiable {
+    case standard, graphite, midnight, ocean, forest, plum, rose, sand
+    var id: String { rawValue }
+    var title: String { self == .standard ? "Default" : rawValue.capitalized }
+
+    // Under the glass (nil: the window's own gray, as always).
+    var base: NSColor? {
+        switch self {
+        case .standard: nil
+        case .graphite: dynamicColor(0xF4F4F5, 0x101012)
+        case .midnight: dynamicColor(0xE7ECF7, 0x111A2E)
+        case .ocean: dynamicColor(0xE2F0F2, 0x0D2328)
+        case .forest: dynamicColor(0xE5F0E7, 0x112218)
+        case .plum: dynamicColor(0xF0E7F3, 0x21152A)
+        case .rose: dynamicColor(0xF7E8EB, 0x2A161B)
+        case .sand: dynamicColor(0xF5EEE3, 0x272017)
+        }
+    }
+    // Its dot in Settings: a clear hint of its color (the backgrounds
+    // themselves are pale in light mode, too alike to tell apart as dots).
+    var swatch: Color {
+        switch self {
+        case .standard: Color(nsColor: .windowBackgroundColor)
+        case .graphite: Color(red: 0.36, green: 0.36, blue: 0.39)
+        case .midnight: Color(red: 0.27, green: 0.34, blue: 0.56)
+        case .ocean: Color(red: 0.24, green: 0.53, blue: 0.57)
+        case .forest: Color(red: 0.31, green: 0.52, blue: 0.36)
+        case .plum: Color(red: 0.53, green: 0.37, blue: 0.6)
+        case .rose: Color(red: 0.71, green: 0.43, blue: 0.5)
+        case .sand: Color(red: 0.72, green: 0.6, blue: 0.42)
+        }
+    }
+    // The answers' text on it.
+    var text: NSColor? {
+        switch self {
+        case .standard: nil
+        case .graphite: dynamicColor(0x161618, 0xEDEDEF)
+        case .midnight: dynamicColor(0x18203A, 0xE3E9FA)
+        case .ocean: dynamicColor(0x10282D, 0xDDF0F2)
+        case .forest: dynamicColor(0x15261A, 0xE0F0E4)
+        case .plum: dynamicColor(0x2A1834, 0xF0E4F6)
+        case .rose: dynamicColor(0x351A20, 0xF8E3E8)
+        case .sand: dynamicColor(0x30261A, 0xF4EADC)
         }
     }
 }
@@ -53,8 +106,15 @@ enum ChatColor: String, CaseIterable, Identifiable {
     var colorfulText: Bool = ChatStyle.storedColorfulText {
         didSet { UserDefaults.standard.set(colorfulText, forKey: "colorfulText"); restyle() }
     }
+    var background: ChatBackground = ChatStyle.storedBackground {
+        didSet { UserDefaults.standard.set(background.rawValue, forKey: "chatBackground"); restyle() }
+    }
+    var moreContrast: Bool = ChatStyle.storedMoreContrast {
+        didSet { UserDefaults.standard.set(moreContrast, forKey: "moreContrast"); restyle() }
+    }
 
     private func restyle() {
+        Self.text = Self.makeAnswerText()
         MarkdownCache.shared.removeAll()
         version += 1
     }
@@ -63,38 +123,123 @@ enum ChatColor: String, CaseIterable, Identifiable {
     static var storedColor: ChatColor { UserDefaults.standard.string(forKey: "chatColor").flatMap(ChatColor.init) ?? .gray }
     static var storedCodeColors: Bool { UserDefaults.standard.object(forKey: "codeColors") as? Bool ?? true }
     static var storedColorfulText: Bool { UserDefaults.standard.bool(forKey: "colorfulText") }
+    static var storedBackground: ChatBackground { UserDefaults.standard.string(forKey: "chatBackground").flatMap(ChatBackground.init) ?? .standard }
+    static var storedMoreContrast: Bool { UserDefaults.standard.bool(forKey: "moreContrast") }
 
-    // The color headings, inline code and quote bars take when colorful text
-    // is on: the chosen color, or the system accent with gray.
+    // A soft tint for headings, list markers and quote bars (colored text):
+    // the chosen color (or the accent) mixed well into the text color, so it
+    // colors without shouting.
     static var textTint: NSColor? {
         guard storedColorfulText else { return nil }
-        return storedColor.nsColor ?? .controlAccentColor
+        let tint = storedColor.nsColor ?? .controlAccentColor
+        let text = answerText
+        return NSColor(name: nil) { a in
+            var mixed = text
+            a.performAsCurrentDrawingAppearance {
+                let t = tint.usingColorSpace(.sRGB) ?? tint, b = text.usingColorSpace(.sRGB) ?? text
+                mixed = t.blended(withFraction: 0.45, of: b) ?? t
+            }
+            return mixed
+        }
+    }
+
+    // Answers' text: the background's matching tone; with more contrast,
+    // pure black or white. Worked out once per change (it's asked for on
+    // every run of text while answers stream in).
+    static var answerText: NSColor { text }
+    nonisolated(unsafe) private static var text = makeAnswerText()
+    private static func makeAnswerText() -> NSColor {
+        if storedMoreContrast { return NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .white : .black } }
+        return storedBackground.text ?? .labelColor
+    }
+
+    // The same, partly transparent (an answer's newest words fading in).
+    static func answerText(alpha: CGFloat) -> NSColor {
+        let base = answerText
+        // The plain look: as it always was (the quick way).
+        if base == .labelColor { return NSColor.labelColor.withAlphaComponent(alpha) }
+        return NSColor(name: nil) { a in
+            var c = base
+            a.performAsCurrentDrawingAppearance { c = (base.usingColorSpace(.sRGB) ?? base).withAlphaComponent(alpha) }
+            return c
+        }
+    }
+
+    // Code boxes and file cards behind the text.
+    static var boxFill: NSColor { NSColor.labelColor.withAlphaComponent(storedMoreContrast ? 0.11 : 0.06) }
+
+    // The glass's tint: the window's gray at 40% (as always), a theme's color,
+    // or with more contrast nearly solid.
+    var backgroundFill: Color {
+        let opaque = moreContrast
+        if let base = background.base { return Color(nsColor: base).opacity(opaque ? 0.96 : 0.7) }
+        return Color(nsColor: .windowBackgroundColor).opacity(opaque ? 0.94 : 0.4)
     }
 }
 
 // MARK: Your messages
 
-// Your messages' bubble. Gray by default, but clearly set apart from the
-// window (it was a faint 8%); or a soft tint of a color, or solid with white text.
+// Your messages' bubble. Gray by default, set apart from the window; or a
+// soft tint of a color, or solid with white text.
 struct UserBubbleStyle {
     let fill: Color
     let text: Color?
 
     static var current: UserBubbleStyle {
         let s = ChatStyle.shared
+        let strong = s.moreContrast
+        // Its text matches the answers' (a theme's tone, or pure with more contrast).
+        let text: Color? = strong || s.background != .standard ? Color(nsColor: ChatStyle.answerText) : nil
         guard let c = s.color.nsColor else {
-            return UserBubbleStyle(fill: Color(nsColor: Self.gray), text: nil)
+            return UserBubbleStyle(fill: Color(nsColor: strong ? Self.grayStrong : Self.gray), text: text)
         }
         if s.solid { return UserBubbleStyle(fill: Color(nsColor: c), text: .white) }
-        return UserBubbleStyle(fill: Color(nsColor: c).opacity(0.24), text: nil)
+        return UserBubbleStyle(fill: Color(nsColor: c).opacity(strong ? 0.32 : 0.2), text: text)
     }
 
     private static let gray = NSColor(name: nil) { a in
         a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(white: 1, alpha: 0.16) : NSColor(white: 0, alpha: 0.11)
     }
+    private static let grayStrong = NSColor(name: nil) { a in
+        a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(white: 1, alpha: 0.26) : NSColor(white: 0, alpha: 0.18)
+    }
 }
 
 // MARK: Settings
+
+// Settings → Appearance: Background, then Colors (with a preview made by the
+// chat's own drawing, so it shows exactly what each switch does).
+struct ChatBackgroundSettings: View {
+    @Bindable private var style = ChatStyle.shared
+
+    var body: some View {
+        Section("Background") {
+            LabeledContent("Chat background") {
+                HStack(spacing: 7) {
+                    ForEach(ChatBackground.allCases) { b in
+                        Button { style.background = b } label: {
+                            Circle()
+                                .fill(b.swatch)
+                                .overlay(Circle().stroke(Color.primary.opacity(0.25), lineWidth: 0.5))
+                                .frame(width: 17, height: 17)
+                                .overlay(Circle().stroke(Color.primary.opacity(style.background == b ? 0.85 : 0), lineWidth: 2).padding(-3))
+                        }
+                        .buttonStyle(.plain)
+                        .help(b.title)
+                    }
+                }
+                .padding(.vertical, 3)
+            }
+            Toggle(isOn: $style.moreContrast) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("More contrast")
+                    Text("A solid background, darker text and stronger edges on your messages and code.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
 
 struct ChatColorSettings: View {
     @Bindable private var style = ChatStyle.shared
@@ -102,12 +247,12 @@ struct ChatColorSettings: View {
     var body: some View {
         Section("Colors") {
             LabeledContent("Your messages") {
-                HStack(spacing: 6) {
+                HStack(spacing: 7) {
                     ForEach(ChatColor.allCases) { c in
                         Button { style.color = c } label: {
                             Circle()
-                                .fill(c.nsColor.map { Color(nsColor: $0) } ?? Color.secondary.opacity(0.45))
-                                .frame(width: 16, height: 16)
+                                .fill(c.nsColor.map { Color(nsColor: $0) } ?? Color.secondary.opacity(0.4))
+                                .frame(width: 17, height: 17)
                                 .overlay(Circle().stroke(Color.primary.opacity(style.color == c ? 0.85 : 0), lineWidth: 2).padding(-3))
                         }
                         .buttonStyle(.plain)
@@ -133,40 +278,55 @@ struct ChatColorSettings: View {
             }
             Toggle(isOn: $style.colorfulText) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Colored text in answers")
-                    Text("Headings, inline code, list markers and quotes in \(style.color == .gray ? "your accent color" : "the color above").")
+                    Text("Tinted headings")
+                    Text("Headings, list markers and quote bars take a soft tint of \(style.color == .gray ? "your accent color" : "your messages' color").")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
             ChatColorPreview()
+                .listRowInsets(EdgeInsets())
         }
     }
 }
 
-// A small sample of a chat with the colors chosen.
+// A short chat, drawn as the chat draws it, on the background chosen.
 struct ChatColorPreview: View {
+    static let sample = """
+        ### Looping
+        - Use `for` over any list.
+        - Stop early with `break`.
+
+        ```python
+        for name in names:  # each one
+            print(f"Hi {name}", 3)
+        ```
+        """
+
     var body: some View {
         let style = ChatStyle.shared
+        let _ = style.version
         let bubble = UserBubbleStyle.current
-        let tint = style.colorfulText ? Color(nsColor: style.color.nsColor ?? .controlAccentColor) : Color.primary
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Spacer()
                 Text("How do I loop in Python?")
-                    .font(.system(size: 12))
+                    .font(.system(size: 14))
                     .foregroundStyle(bubble.text ?? .primary)
-                    .padding(.horizontal, 11).padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(bubble.fill))
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(RoundedRectangle(cornerRadius: 18).fill(bubble.fill))
             }
-            Text("Looping").font(.system(size: 13, weight: .semibold)).foregroundStyle(tint)
-            (Text("Use ") + Text("for").font(.system(size: 11.5, design: .monospaced)).foregroundColor(style.colorfulText ? tint : .primary)
-                + Text(" over any list:")).font(.system(size: 12))
-            Text(AttributedString(highlightedCode("for name in names:  # each one\n    print(f\"Hi {name}\", 3)", language: "python", size: 11.5)))
-                .padding(.horizontal, 10).padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+            MarkdownView(text: Self.sample)
         }
-        .padding(.vertical, 4)
+        .padding(16)
+        .background(
+            ZStack {
+                // What's behind the glass, roughly: a mid tone, then the chat's tint.
+                Rectangle().fill(.background)
+                Rectangle().fill(style.backgroundFill)
+            }
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(10)
         .allowsHitTesting(false)
     }
 }

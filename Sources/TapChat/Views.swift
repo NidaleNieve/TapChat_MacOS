@@ -117,8 +117,9 @@ struct RootView: View {
         .mask(alignment: .bottom) { shape.frame(height: h) }
         .background(alignment: .bottom) {
             ZStack {
-                // A tint under the content makes the glass a little more opaque.
-                shape.fill(Color(nsColor: .windowBackgroundColor).opacity(0.4))
+                // A tint under the content makes the glass a little more opaque
+                // (or a chosen background's color; nearly solid with more contrast).
+                shape.fill(ChatStyle.shared.backgroundFill)
                     .glassEffect(.regular, in: shape)
                     .background(shape.fill(Color.black.opacity(0.001)).shadow(color: .black.opacity(0.28), radius: 16, y: 7))
                     .allowsHitTesting(false)
@@ -661,23 +662,23 @@ struct IconButton: View {
     }
 }
 
-// A side chat's "knows the main chat" switch: filled while it does.
+// A side chat's "knows the main chat" switch, in words: a small pill like
+// Send Now's, saying what it does; a click flips it.
 struct SideContextButton: View {
     let model: ChatModel
     @State private var hovering = false
 
     var body: some View {
         Button { model.knowsMain.toggle() } label: {
-            Image(systemName: model.knowsMain ? "link.circle.fill" : "link.circle")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(model.knowsMain ? Color.accentColor : .secondary)
-                .frame(width: 28, height: 28)
-                .background(Circle().fill(Color.primary.opacity(hovering ? 0.08 : 0)))
-                .contentShape(Circle())
+            Text(model.knowsMain ? "Sees main chat" : "Doesn't see main chat")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Capsule().fill(Color.primary.opacity(hovering ? 0.12 : 0.07)))
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help(model.knowsMain ? "Knows the main chat: it's sent along with your questions here (not shown, and nothing goes into the main chat). Click to ask without it."
-                              : "Doesn't know the main chat. Click to send it along with your questions here.")
+        .help(model.knowsMain ? "Questions here are answered with the main chat in mind. It isn't shown here, and nothing you ask goes into it. Click to stop." : "Questions here are answered without the main chat. Click to include it.")
         .onHover { hovering = $0 }
     }
 }

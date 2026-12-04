@@ -1117,7 +1117,7 @@ final class PetController: NSObject {
             act = nil
         }
         if t > nextAct {
-            nextAct = t + Double.random(in: 8...20) / brain.look.activity
+            nextAct = t + Double.random(in: 8...20) / (brain.look.activity * PetPace.current.factor)
             if act == nil, walkTo == nil, launches.isEmpty, outing == nil { idleTrick(t, mouse: mouse) }
         }
         walk(t, dt)
@@ -1576,7 +1576,7 @@ final class PetController: NSObject {
                     let pick = line("scene", names)
                     if pick == "fetch" { startOuting(.fetch) } else if pick == "peekOut" { startOuting(.peek) }
                     else { perform(scenes[names.firstIndex(of: pick) ?? 0], t) }
-                    nextScene = t + Double.random(in: 100...200) / brain.look.activity
+                    nextScene = t + Double.random(in: 100...200) / (brain.look.activity * PetPace.current.factor)
                 } else {
                     var kinds: [ActKind] = [.wiggle, .lookAround, .lookAround, .hum, .stretch, .sneeze, .peek, .nod, .spin,
                                             .tapFoot, .hiccup, .whistle, .shiver, .sproutPat, .flex, .wink, .scratchHead,

@@ -187,7 +187,7 @@ extension BlockView {
         let n = min(fadeTail, text.length)
         for k in 0..<n {
             let opacity = 1 - Double(k + 1) / Double(n + 1)
-            a.addAttribute(.foregroundColor, value: NSColor.labelColor.withAlphaComponent(0.15 + 0.85 * opacity),
+            a.addAttribute(.foregroundColor, value: ChatStyle.answerText(alpha: 0.15 + 0.85 * opacity),
                            range: NSRange(location: text.length - n + k, length: 1))
         }
         return a
@@ -285,7 +285,7 @@ func styled(_ base: NSAttributedString, highlights: [String], fadeTail: Int) -> 
     let n = min(fadeTail, text.length)
     for k in 0..<n {
         let opacity = 1 - Double(k + 1) / Double(n + 1)
-        a.addAttribute(.foregroundColor, value: NSColor.labelColor.withAlphaComponent(0.15 + 0.85 * opacity),
+        a.addAttribute(.foregroundColor, value: ChatStyle.answerText(alpha: 0.15 + 0.85 * opacity),
                        range: NSRange(location: text.length - n + k, length: 1))
     }
     return a
@@ -319,7 +319,7 @@ extension MDBlock {
         case .quote(let s):
             // A bar on the left, like the stacked layout's.
             let a = nsInline(s, size: 14)
-            a.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: NSRange(location: 0, length: a.length))
+            a.addAttribute(.foregroundColor, value: ChatStyle.storedMoreContrast ? ChatStyle.answerText : NSColor.secondaryLabelColor, range: NSRange(location: 0, length: a.length))
             let bar = NSTextBlock()
             bar.setWidth(3, type: .absoluteValueType, for: .border, edge: .minX)
             bar.setBorderColor(ChatStyle.textTint?.withAlphaComponent(0.7) ?? NSColor.secondaryLabelColor.withAlphaComponent(0.5), for: .minX)
@@ -363,7 +363,7 @@ extension MDBlock {
                 p.tailIndent = -12
                 out.append(NSAttributedString(string: line + (i < lines.count - 1 ? "\n" : ""), attributes: [
                     .font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular),
-                    .foregroundColor: NSColor.labelColor,
+                    .foregroundColor: ChatStyle.answerText,
                     .paragraphStyle: p,
                     .tapChatCode: info,
                 ]))
@@ -462,7 +462,7 @@ final class MessageTextView: NSTextView {
 
     override func draw(_ dirtyRect: NSRect) {
         for card in files where card.rect.intersects(dirtyRect) {
-            NSColor.labelColor.withAlphaComponent(0.06).setFill()
+            ChatStyle.boxFill.setFill()
             NSBezierPath(roundedRect: card.rect, xRadius: 10, yRadius: 10).fill()
             let icon = card.info.icon
             icon.draw(in: NSRect(x: card.rect.minX + 12, y: card.rect.midY - 16, width: 32, height: 32),
@@ -471,7 +471,7 @@ final class MessageTextView: NSTextView {
                                                 withAttributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])
         }
         for box in boxes where box.rect.intersects(dirtyRect) {
-            NSColor.labelColor.withAlphaComponent(0.06).setFill()
+            ChatStyle.boxFill.setFill()
             NSBezierPath(roundedRect: box.rect, xRadius: 10, yRadius: 10).fill()
             let label = box.info.language.isEmpty ? "code" : box.info.language
             (label as NSString).draw(at: NSPoint(x: box.rect.minX + 12, y: box.rect.minY + 8),
@@ -671,8 +671,7 @@ func nsInline(_ a: AttributedString, size: CGFloat, weight: NSFont.Weight = .reg
                                                                      .foregroundColor: NSColor.secondaryLabelColor]))
             continue
         }
-        var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor]
-        if intent.contains(.code), let tint = ChatStyle.textTint { attrs[.foregroundColor] = tint }
+        var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ChatStyle.answerText]
         if let link = run.link { attrs[.link] = link }
         if intent.contains(.strikethrough) { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
         out.append(NSAttributedString(string: String(a[run.range].characters), attributes: attrs))
@@ -694,7 +693,7 @@ func listText(_ items: [MDListItem]) -> NSAttributedString {
         para.paragraphSpacing = 2
         let start = out.length
         out.append(NSAttributedString(string: "\t\(item.marker)\t", attributes: [
-            .font: NSFont.systemFont(ofSize: 14), .foregroundColor: ChatStyle.textTint ?? NSColor.secondaryLabelColor]))
+            .font: NSFont.systemFont(ofSize: 14), .foregroundColor: ChatStyle.textTint ?? (ChatStyle.storedMoreContrast ? ChatStyle.answerText : NSColor.secondaryLabelColor)]))
         out.append(nsInline(item.text, size: 14))
         if n < items.count - 1 { out.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 14)])) }
         out.addAttribute(.paragraphStyle, value: para, range: NSRange(location: start, length: out.length - start))
