@@ -376,8 +376,9 @@ extension MDBlock {
             // text, once the block is finished (coloring it again on every
             // update while it streams in cost ~30% more CPU).
             if !open, !code.isEmpty, ChatStyle.storedCodeColors {
+                let palette = CodeTheme.current.palette
                 for (range, kind) in CodeScanner.tokens(code, language: language) where NSMaxRange(range) <= out.length {
-                    out.addAttribute(.foregroundColor, value: kind.color, range: range)
+                    out.addAttribute(.foregroundColor, value: palette[kind] ?? kind.color, range: range)
                 }
             }
             return out

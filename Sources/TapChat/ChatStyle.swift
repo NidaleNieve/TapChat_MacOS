@@ -19,7 +19,7 @@ func dynamicColor(_ light: UInt32, _ dark: UInt32, alpha: CGFloat = 1) -> NSColo
     return NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? d : l }
 }
 
-// Your messages' color: muted tones, not the system's bright ones.
+// Your messages' accent colors.
 enum ChatColor: String, CaseIterable, Identifiable {
     case gray, blue, indigo, purple, pink, orange, green, teal
     var id: String { rawValue }
@@ -29,13 +29,13 @@ enum ChatColor: String, CaseIterable, Identifiable {
     var nsColor: NSColor? {
         switch self {
         case .gray: nil
-        case .blue: dynamicColor(0x5A82C2, 0x6C90CC)
-        case .indigo: dynamicColor(0x6D6CBA, 0x7F7ECB)
-        case .purple: dynamicColor(0x8E6DB4, 0x9C80C2)
-        case .pink: dynamicColor(0xBC7395, 0xC786A3)
-        case .orange: dynamicColor(0xC08552, 0xCC9564)
-        case .green: dynamicColor(0x5B9369, 0x6DA47B)
-        case .teal: dynamicColor(0x4F8F97, 0x62A0A8)
+        case .blue: dynamicColor(0x2868DB, 0x4C92FF)
+        case .indigo: dynamicColor(0x5546D5, 0x9080FF)
+        case .purple: dynamicColor(0x903DC1, 0xC180EF)
+        case .pink: dynamicColor(0xC63E79, 0xF273A8)
+        case .orange: dynamicColor(0xC55D17, 0xF49746)
+        case .green: dynamicColor(0x258046, 0x52C878)
+        case .teal: dynamicColor(0x087E8D, 0x45BBC8)
         }
     }
 }
@@ -64,8 +64,8 @@ enum ChatBackground: String, CaseIterable, Identifiable {
     // themselves are pale in light mode, too alike to tell apart as dots).
     var swatch: Color {
         switch self {
-        case .standard: Color(nsColor: .windowBackgroundColor)
-        case .graphite: Color(red: 0.36, green: 0.36, blue: 0.39)
+        case .standard: Color(nsColor: dynamicColor(0xE8E8EA, 0x37373A))
+        case .graphite: Color(nsColor: dynamicColor(0xF4F4F5, 0x101012))
         case .midnight: Color(red: 0.27, green: 0.34, blue: 0.56)
         case .ocean: Color(red: 0.24, green: 0.53, blue: 0.57)
         case .forest: Color(red: 0.31, green: 0.52, blue: 0.36)
@@ -103,6 +103,16 @@ enum ChatBackground: String, CaseIterable, Identifiable {
     var codeColors: Bool = ChatStyle.storedCodeColors {
         didSet { UserDefaults.standard.set(codeColors, forKey: "codeColors"); restyle() }
     }
+    var codeTheme: CodeTheme = CodeTheme.current {
+        didSet { UserDefaults.standard.set(codeTheme.rawValue, forKey: "codeTheme"); restyle() }
+    }
+
+    func importCodeTheme(_ data: Data) throws {
+        let theme = try ImportedCodeTheme.parse(data)
+        UserDefaults.standard.set(try JSONEncoder().encode(theme), forKey: ImportedCodeTheme.storageKey)
+        codeTheme = .custom
+    }
+
     var colorfulText: Bool = ChatStyle.storedColorfulText {
         didSet { UserDefaults.standard.set(colorfulText, forKey: "colorfulText"); restyle() }
     }
@@ -137,7 +147,7 @@ enum ChatBackground: String, CaseIterable, Identifiable {
             var mixed = text
             a.performAsCurrentDrawingAppearance {
                 let t = tint.usingColorSpace(.sRGB) ?? tint, b = text.usingColorSpace(.sRGB) ?? text
-                mixed = t.blended(withFraction: 0.45, of: b) ?? t
+                mixed = t.blended(withFraction: 0.7, of: b) ?? t
             }
             return mixed
         }
@@ -193,8 +203,17 @@ struct UserBubbleStyle {
         guard let c = s.color.nsColor else {
             return UserBubbleStyle(fill: Color(nsColor: strong ? Self.grayStrong : Self.gray), text: text)
         }
-        if s.solid { return UserBubbleStyle(fill: Color(nsColor: c), text: .white) }
-        return UserBubbleStyle(fill: Color(nsColor: c).opacity(strong ? 0.32 : 0.2), text: text)
+        if s.solid {
+            let softerFill = NSColor(name: nil) { appearance in
+                var fill = c
+                appearance.performAsCurrentDrawingAppearance {
+                    fill = c.blended(withFraction: 0.4, of: NSColor(srgbRed: 0.15, green: 0.16, blue: 0.2, alpha: 1)) ?? c
+                }
+                return fill
+            }
+            return UserBubbleStyle(fill: Color(nsColor: softerFill), text: .white)
+        }
+        return UserBubbleStyle(fill: Color(nsColor: c).opacity(strong ? 0.33 : 0.24), text: text)
     }
 
     private static let gray = NSColor(name: nil) { a in
@@ -225,18 +244,13 @@ struct ChatBackgroundSettings: View {
                                 .overlay(Circle().stroke(Color.primary.opacity(style.background == b ? 0.85 : 0), lineWidth: 2).padding(-3))
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(b.title)
                         .help(b.title)
                     }
                 }
                 .padding(.vertical, 3)
             }
-            Toggle(isOn: $style.moreContrast) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("More contrast")
-                    Text("A solid background, darker text and stronger edges on your messages and code.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
+            Toggle("More contrast", isOn: $style.moreContrast)
         }
     }
 }
@@ -276,6 +290,7 @@ struct ChatColorSettings: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
+            if style.codeColors { CodeThemeSettings() }
             Toggle(isOn: $style.colorfulText) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Tinted headings")
@@ -342,13 +357,14 @@ func highlightedCode(_ code: String, language: String, size: CGFloat = 12.5) -> 
         .font: NSFont.monospacedSystemFont(ofSize: size, weight: .regular), .foregroundColor: NSColor.labelColor,
     ])
     guard ChatStyle.storedCodeColors else { return out }
+    let palette = CodeTheme.current.palette
     for (range, kind) in CodeScanner.tokens(code, language: language) {
-        out.addAttribute(.foregroundColor, value: kind.color, range: range)
+        out.addAttribute(.foregroundColor, value: palette[kind] ?? kind.color, range: range)
     }
     return out
 }
 
-enum CodeToken {
+enum CodeToken: String, CaseIterable {
     case keyword, string, number, comment, type, function, attribute
 
     var color: NSColor {

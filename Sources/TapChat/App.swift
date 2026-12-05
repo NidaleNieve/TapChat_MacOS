@@ -40,7 +40,7 @@ enum Main {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let model = ChatModel()
     var panel: PanelController!
     // The side chat's window, made on first use; open until dismissed.
@@ -116,7 +116,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             OpenMenu.current?.cancelTracking()
             guard let self else { return }
             // Settings left open behind other apps doesn't come along.
-            if !NSApp.isActive, self.panel.panel.isVisible == false { self.settingsWindow?.orderOut(nil) }
+            if !NSApp.isActive, self.panel.panel.isVisible == false {
+                self.settingsWindow?.orderOut(nil)
+                self.pet?.setInSettings(false)
+            }
             // Trying it in the onboarding: the first press opens the bar (or
             // leaves it open, on a replay) and never hides it or the
             // onboarding; the bar glows so it's easy to find. Then as usual.
@@ -420,6 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 420),
                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
             w.title = "TapChat Settings"
+            w.delegate = self
             w.isReleasedWhenClosed = false
             w.level = .floating + 1
             w.contentViewController = NSHostingController(rootView: SettingsView(model: model, onHotkeyChange: { [weak self] in
@@ -427,7 +431,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }, onDockChange: { [weak self] on in self?.setShowInDock(on) },
                onMenuBarChange: { [weak self] on in self?.setShowMenuBarIcon(on) },
                onSetup: { [weak self] in self?.showSetup() },
-               onPetChange: { [weak self] on in self?.setPet(on) },
+               onPetChange: { [weak self] on in
+                   self?.setPet(on)
+                   self?.updatePetPreview()
+               },
+               onPetTabChange: { [weak self] in self?.updatePetPreview() },
                onSettingsShown: { [weak self] in self?.pet?.comeBackIfAway() },
                onOnboarding: { [weak self] in
                    // Settings floats above it: out of the way first. The
@@ -444,6 +452,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.refreshUsage()
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
+        updatePetPreview()
+    }
+
+    private func updatePetPreview() {
+        let onPetTab = UserDefaults.standard.string(forKey: "settingsTab") == "pet"
+        pet?.setInSettings(onPetTab && settingsWindow?.isVisible == true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        pet?.setInSettings(false)
     }
 }
 
@@ -464,6 +482,7 @@ struct SettingsView: View {
     var onMenuBarChange: (Bool) -> Void
     var onSetup: () -> Void = {}
     var onPetChange: (Bool) -> Void = { _ in }
+    var onPetTabChange: () -> Void = {}
     var onSettingsShown: () -> Void = {}
     var onOnboarding: () -> Void = {}
     @State private var showInDock = Settings.showInDock
@@ -483,7 +502,9 @@ struct SettingsView: View {
     @State private var creatingPet = false
     @State private var customizingPet = false
     @State private var sideKnowsMain = Settings.sideKnowsMain
-    @State private var petTalk = PetTalk.current
+    @State private var petEnergy = PetEnergy.current
+    @State private var previewLook = PetLook.current
+    @State private var petReaction = Date.distantPast
     @State private var petPace = PetPace.current
     @State private var questionRail = Settings.questionRail
     @State private var questionSummaries = Settings.questionSummaries
@@ -566,23 +587,39 @@ struct SettingsView: View {
     // Settings in tabs, each short (it had become one long list): General,
     // Appearance, Chat, Pet and Advanced. The last tab shown opens again.
     @AppStorage("settingsTab") private var tab = "general"
-    private static let tabs: [(id: String, title: String, symbol: String)] = [
-        ("general", "General", "gearshape"), ("appearance", "Appearance", "paintbrush"),
-        ("chat", "Chat", "bubble.left.and.text.bubble.right"), ("pet", "Pet", "pawprint"),
-        ("advanced", "Advanced", "wrench.and.screwdriver"),
+    private static let tabs: [(id: String, title: String)] = [
+        ("general", "General"), ("appearance", "Appearance"), ("chat", "Chat"),
+        ("pet", "Pet"), ("advanced", "Advanced"),
     ]
 
     var body: some View {
-        // The tabs across the top, always in view (as a window toolbar they
-        // ended up folded away behind a » button).
         VStack(spacing: 0) {
             HStack(spacing: 2) {
-                ForEach(Self.tabs, id: \.id) { t in
-                    SettingsTabButton(title: t.title, symbol: t.symbol, selected: tab == t.id) { tab = t.id }
+                ForEach(Self.tabs, id: \.id) { item in
+                    let selected = tab == item.id
+                    Button { tab = item.id } label: {
+                        Text(item.title)
+                            .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? Color.primary : Color.secondary)
+                            .padding(.horizontal, 12)
+                            .frame(height: 26)
+                            .background {
+                                if selected {
+                                    Capsule().fill(Color.primary.opacity(0.11))
+                                }
+                            }
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
-            .padding(.top, 6).padding(.bottom, 6)
+            .padding(3)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity)
+            .background(Color(nsColor: .windowBackgroundColor))
             Divider()
             switch tab {
             case "appearance": appearanceTab
@@ -591,6 +628,11 @@ struct SettingsView: View {
             case "advanced": advanced
             default: general
             }
+        }
+        .onChange(of: tab) { onPetTabChange() }
+        .onReceive(NotificationCenter.default.publisher(for: PetLook.changed)) { _ in
+            previewLook = PetLook.current
+            petReaction = Date()
         }
         .sheet(isPresented: $showMemories) { MemoriesSheet() }
         .sheet(isPresented: $creatingPet) { CreatePetSheet() }
@@ -677,7 +719,7 @@ struct SettingsView: View {
     private var appearanceTab: some View {
         Form {
             Section("Mode") {
-                Picker("Light or dark", selection: $appearance) {
+                Picker("Appearance", selection: $appearance) {
                     ForEach(AppAppearance.allCases) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)
@@ -744,7 +786,7 @@ struct SettingsView: View {
                 Toggle(isOn: $sideKnowsMain) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Side chats know the main chat")
-                        Text("Your questions in a side chat are answered with the main chat in mind. It isn't shown there, and nothing you ask goes into the main chat. A side chat can still turn it off for itself: click “Sees main chat” at its top.")
+                        Text("Your questions in a side chat are answered with the main chat in mind.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -855,101 +897,64 @@ struct SettingsView: View {
     private var petTab: some View {
         Form {
             Section {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Pet")
-                        Text("Your little buddy in the corner of your screen. Tap it to open the chat.")
-                            .font(.caption).foregroundStyle(.secondary)
+                Toggle("Show pet", isOn: $petOn)
+                    .onChange(of: petOn) {
+                        Settings.pet = petOn
+                        onPetChange(petOn)
+                        if petOn { petLibrary = PetLook.library() }
                     }
-                    Spacer()
-                    Toggle("Pet", isOn: $petOn)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                }
-                .onChange(of: petOn) {
-                    Settings.pet = petOn
-                    onPetChange(petOn)
-                    if petOn { petLibrary = PetLook.library() }
-                }
-                // Hidden for a while: opening Settings brings it back.
-                .onAppear { petOn = Settings.pet; if petOn { onSettingsShown(); petLibrary = PetLook.library() } }
                 if petOn {
-                    // One compact row: the look, + to add a pet, − to remove an added one.
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Look")
-                            Text("Add your own: make one with an AI, or import a pet file.")
-                                .font(.caption).foregroundStyle(.secondary)
+                    PetPreview(look: previewLook, reaction: petReaction, energy: petEnergy.factor,
+                               clearance: 15, active: !customizingPet && !creatingPet)
+                        .frame(height: 112)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityHidden(true)
+                }
+            }
+            if petOn {
+                Section("Appearance") {
+                    Picker("Pet design", selection: $petLook) {
+                        Text("Sprout").tag("")
+                        ForEach(petLibrary, id: \.id) { Text($0.name).tag($0.id) }
+                    }
+                    .onChange(of: petLook) { PetLook.selected = petLook }
+                    HStack {
+                        Button("Customize…") { customizingPet = true }
+                        Menu("Add Pet") {
+                            Button("Create Pet with AI…") { creatingPet = true }
+                            Button("Import Pet File…") { importPet() }
                         }
-                        Spacer()
-                        Picker("Look", selection: $petLook) {
-                            Text("Sprout").tag("")
-                            ForEach(petLibrary, id: \.id) { Text($0.name).tag($0.id) }
-                        }
-                        .labelsHidden()
                         .fixedSize()
-                        .onChange(of: petLook) { PetLook.selected = petLook }
                         if !petLook.isEmpty {
-                            Button {
+                            Spacer()
+                            Button("Remove") {
                                 PetLook.remove(petLook)
                                 petLook = ""
                                 petLibrary = PetLook.library()
-                            } label: { Text("Remove") }
-                            .help("Remove \(petLibrary.first { $0.id == petLook }?.name ?? "this pet")")
+                            }
+                            .help("Remove \(previewLook.name)")
                         }
-                        Menu {
-                            Button("Create Pet with AI…") { creatingPet = true }
-                            Button("Import Pet File…") { importPet() }
-                        } label: {
-                            Label("Add Pet", systemImage: "plus").labelStyle(.titleAndIcon)
-                        }
-                        // A clear blue button, not a grey symbol.
-                        .menuStyle(.button)
-                        .buttonStyle(.borderedProminent)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
                     }
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Appearance")
-                            Text("Colors, shape, what's on its head and how lively it is.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Customize…") { customizingPet = true }
+                }
+                Section("Behavior") {
+                    Picker("Activity frequency", selection: $petPace) {
+                        ForEach(PetPace.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Talk")
-                            Text("How often it says something in a speech bubble.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Picker("Talk", selection: $petTalk) {
-                            ForEach(PetTalk.allCases, id: \.self) { Text($0.title).tag($0) }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                        .onChange(of: petTalk) { PetTalk.current = petTalk }
+                    .onChange(of: petPace) { PetPace.current = petPace; petReaction = Date() }
+                    Picker("Liveliness", selection: $petEnergy) {
+                        ForEach(PetEnergy.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Tricks")
-                            Text("How often it does things on its own: tricks, games, little walks.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Picker("Tricks", selection: $petPace) {
-                            ForEach(PetPace.allCases, id: \.self) { Text($0.title).tag($0) }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                        .onChange(of: petPace) { PetPace.current = petPace }
-                    }
+                    .onChange(of: petEnergy) { PetEnergy.current = petEnergy; petReaction = Date() }
                 }
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            petOn = Settings.pet
+            petLook = PetLook.selected
+            previewLook = PetLook.current
+            petLibrary = PetLook.library()
+        }
     }
 
     private var advanced: some View {
@@ -1001,31 +1006,6 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-    }
-}
-
-// One of Settings' tabs: an icon over its name, the chosen one highlighted.
-struct SettingsTabButton: View {
-    let title: String
-    let symbol: String
-    let selected: Bool
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            VStack(spacing: 3) {
-                Image(systemName: symbol).font(.system(size: 17, weight: .regular)).frame(height: 21)
-                Text(title).font(.system(size: 11))
-            }
-            .frame(width: 78, height: 48)
-            .foregroundStyle(selected ? Color.accentColor : .secondary)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(selected ? 0.08 : hovering ? 0.04 : 0)))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
     }
 }
 

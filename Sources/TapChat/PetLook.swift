@@ -26,6 +26,7 @@ struct PetFile: Codable {
         var height: Double?
         var belly: Bool?
         var shine: Bool?
+        var handLength: Double? = nil
     }
 }
 
@@ -34,6 +35,7 @@ struct PetLook: Equatable {
     var author: String?
     var colors: [String: String] = PetLook.defaultColors
     var width: CGFloat = 1, height: CGFloat = 1
+    var handLength: CGFloat = 1
     var belly = true, shine = true
     var top = "sprout"
     var eyes = "round"
@@ -225,6 +227,10 @@ struct PetLook: Equatable {
             look.height = CGFloat(min(1.25, max(0.8, b.height ?? 1)))
             look.belly = b.belly ?? true
             look.shine = b.shine ?? true
+            if let length = b.handLength {
+                if (0.65...1.4).contains(length) { look.handLength = CGFloat(length) }
+                else { problems.append("Hand length must be between 0.65 and 1.4.") }
+            }
         }
         if let top = file.top {
             if tops.contains(where: { $0.0 == top }) { look.top = top } else { problems.append("\"top\": \"\(top)\" isn't one of \(tops.map(\.0).joined(separator: ", ")).") }
@@ -343,7 +349,7 @@ struct PetLook: Equatable {
 
 struct PetImportError: Error { let problems: [String] }
 
-// How often the pet does things on its own (Settings → Pet → Tricks): its
+// How often the pet does things on its own (Settings → Pet → Activity frequency): its
 // tricks and scenes come this much more or less often (a pet's own
 // liveliness, from its look, on top).
 enum PetPace: String, CaseIterable {
@@ -373,8 +379,31 @@ enum PetPace: String, CaseIterable {
     }
 }
 
-// How much the pet talks (Settings → Pet → Talk): the least time between two
-// of its optional remarks. Off: no speech bubbles at all.
+// How expressive its idle movement is. Activity frequency controls when
+// it starts a little activity, independently of how it moves.
+enum PetEnergy: String, CaseIterable {
+    case calm, balanced, lively
+
+    static var current: PetEnergy {
+        get { UserDefaults.standard.string(forKey: "petEnergy").flatMap(PetEnergy.init) ?? .balanced }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: "petEnergy")
+            NotificationCenter.default.post(name: changed, object: nil)
+        }
+    }
+
+    static let changed = Notification.Name("PetEnergyChanged")
+    var title: String { rawValue.capitalized }
+    var factor: CGFloat {
+        switch self {
+        case .calm: 0.65
+        case .balanced: 1
+        case .lively: 1.35
+        }
+    }
+}
+
+// Keep honoring existing speech preferences after removing their picker.
 enum PetTalk: String, CaseIterable {
     case more, normal, less, off
 

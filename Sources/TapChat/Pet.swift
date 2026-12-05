@@ -168,6 +168,8 @@ final class PetController: NSObject {
     private var timer: Timer?
     private var interval: TimeInterval = 0
     private var observers: [NSObjectProtocol] = []
+    private var inSettings = false
+    private var energy = PetEnergy.current.factor
 
     // State.
     private var mood: Mood = .idle
@@ -331,6 +333,9 @@ final class PetController: NSObject {
             self.hop()
             self.emit(.sparkle, count: 4, spread: 30, life: 0.8, y: -10, vy: 40, delay: 0.08)
         })
+        observers.append(NotificationCenter.default.addObserver(forName: PetEnergy.changed, object: nil, queue: .main) { [weak self] _ in
+            self?.energy = PetEnergy.current.factor
+        })
         lastCount = model.chat.messages.count
         lastDraft = model.draft.utf8.count
         lastChatId = model.chat.id
@@ -382,6 +387,22 @@ final class PetController: NSObject {
         window.order(.below, relativeTo: chat.panel.windowNumber)
     }
 
+    func setInSettings(_ shown: Bool) {
+        guard shown != inSettings else { return }
+        inSettings = shown
+        if shown {
+            timer?.invalidate()
+            timer = nil
+            window.orderOut(nil)
+        } else {
+            if mood != .away {
+                window.orderFrontRegardless()
+                stayBehindChat()
+            }
+            if pausedAt == nil { resume() }
+        }
+    }
+
     private func pause() {
         timer?.invalidate()
         timer = nil
@@ -430,7 +451,9 @@ final class PetController: NSObject {
     }
 
     private func resume() {
+        guard !inSettings else { return }
         last = CACurrentMediaTime()
+        timer?.invalidate()
         timer = nil
         schedule(1.0 / 60)
     }
@@ -475,7 +498,8 @@ final class PetController: NSObject {
     // The body on screen (for clicks and petting).
     private var bodyRect: NSRect {
         let f = window.frame
-        let w = Self.bodyW * (1 + pose.squash), h = Self.bodyH * (1 - pose.squash)
+        let w = Self.bodyW * brain.look.width * (1 + pose.squash)
+        let h = Self.bodyH * brain.look.height * (1 - pose.squash)
         return NSRect(x: f.midX - w / 2, y: f.minY + Self.floor + pose.lift + pose.bob - 6, width: w, height: h + 22)
     }
 
@@ -1141,7 +1165,13 @@ final class PetController: NSObject {
             emit(.z, spread: 4, life: 2.6, x: 24, y: -6, vy: 22)
         }
 
-        brain.pose = pose
+        var drawing = pose
+        if mood == .idle || mood == .listening {
+            drawing.sprout *= energy
+            drawing.squash *= energy
+            drawing.lean += min(12, max(-12, drawing.lean)) * (energy - 1)
+        }
+        brain.pose = drawing
         let still = mood == .sleeping && act == nil && pose.lift == 0 && walkTo == nil && !holding
         // Only breathing (nothing else moving, no blink due, the cursor still):
         // 30 frames a second look the same and cost half.
@@ -2735,7 +2765,8 @@ struct PetCreature: View {
     let c: PetColors
 
     var body: some View {
-        let w = PetController.bodyW, h = PetController.bodyH
+        let w = PetController.bodyW * look.width
+        let h = PetController.bodyH * look.height
         let sx = 1 + p.squash, sy = 1 - p.squash
         // Spinning round: narrower side-on, the face gone while its back is turned.
         let turnCos = CGFloat(cos(Double(p.turn)))
@@ -2748,7 +2779,7 @@ struct PetCreature: View {
                     .fill(LinearGradient(colors: [c.limb, c.foot], startPoint: .top, endPoint: .bottom))
                     .frame(width: 21, height: 11)
                     .rotationEffect(.degrees(Double(p.swing * (1 + s * 0.15) + s * 8 * p.dangle)), anchor: .top)
-                    .offset(x: (s * 18 * sx + p.swing * 0.25) * max(0.3, abs(turnCos)), y: -(side < 0 ? p.footL : p.footR) + p.dangle * 7)
+                    .offset(x: (s * 18 * look.width * sx + p.swing * 0.25) * max(0.3, abs(turnCos)), y: -(side < 0 ? p.footL : p.footR) + p.dangle * 7)
             }
 
             ZStack {
@@ -2757,7 +2788,8 @@ struct PetCreature: View {
                     let s = CGFloat(side)
                     let raise = side < 0 ? p.armL : p.armR
                     // Held, the right arm stretches up to hold on.
-                    let length = 23 + (side > 0 ? 23 * p.rope : 0)
+                    let arm = 23 * look.handLength
+                    let length = side > 0 ? arm + (46 - arm) * p.rope : arm
                     Capsule()
                         .fill(LinearGradient(colors: [c.limb, c.foot], startPoint: .top, endPoint: .bottom))
                         .frame(width: 11, height: length)
@@ -2795,7 +2827,7 @@ struct PetCreature: View {
                 }
             }
             .frame(width: w, height: h)
-            .scaleEffect(x: sx * max(0.16, abs(turnCos)) * look.width, y: sy * look.height, anchor: .bottom)
+            .scaleEffect(x: sx * max(0.16, abs(turnCos)), y: sy, anchor: .bottom)
             .offset(y: -5)
         }
         .frame(width: 140, height: 140, alignment: .bottom)

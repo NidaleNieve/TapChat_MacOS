@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 // Settings → Pet → Customize…: the pet's colors, shape, what's on its head,
-// eyes and liveliness, with a live preview. Saved as a pet file in the
+// eyes and hand length, with a live preview. Saved as a pet file in the
 // library (the built-in Sprout gets a copy; an added pet is changed, keeping
 // its lines), then picked as the look.
 struct PetCustomizeSheet: View {
@@ -23,7 +23,7 @@ struct PetCustomizeSheet: View {
     @State private var shine = true
     @State private var width = 1.0
     @State private var height = 1.0
-    @State private var activity = 1.0
+    @State private var handLength = 1.0
     // The rest of the colors (mouth, tongue), kept as they are.
     @State private var colors: [String: String] = PetLook.defaultColors
     @State private var problem: String?
@@ -47,11 +47,11 @@ struct PetCustomizeSheet: View {
             Text("Customize Pet").font(.headline)
             HStack(alignment: .top, spacing: 18) {
                 PetPreview(look: look)
-                    .frame(width: 170, height: 190)
+                    .frame(width: 154, height: 116)
                     .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.05)))
                 Form {
                     TextField("Name", text: $name)
-                    LabeledContent("Colors") {
+                    LabeledContent("Presets") {
                         HStack(spacing: 5) {
                             ForEach(Self.presets, id: \.0) { preset in
                                 Button { apply(preset) } label: {
@@ -65,23 +65,19 @@ struct PetCustomizeSheet: View {
                             }
                         }
                     }
-                    LabeledContent("Custom") {
-                        HStack(spacing: 14) {
-                            well("Body", $body_)
-                            well("On its head", $topColor)
-                        }
+                    Section("Custom Colors") {
+                        ColorPicker("Body", selection: $body_, supportsOpacity: false)
+                        ColorPicker("Headpiece", selection: $topColor, supportsOpacity: false)
+                        ColorPicker("Eyes", selection: $eyes, supportsOpacity: false)
+                        ColorPicker("Cheeks", selection: $cheekColor, supportsOpacity: false)
                     }
-                    LabeledContent("Face") {
-                        HStack(spacing: 14) {
-                            well("Eyes", $eyes)
-                            well("Cheeks", $cheekColor)
-                        }
-                    }
-                    Picker("On its head", selection: $top) {
+                    Picker("Headpiece", selection: $top) {
                         ForEach(PetLook.tops.map(\.0), id: \.self) { Text(Self.topNames[$0] ?? $0).tag($0) }
                     }
-                    Picker("Eyes", selection: $eyeStyle) {
-                        Text("Round").tag("round"); Text("Big").tag("big"); Text("Small").tag("small")
+                    Picker("Eye size", selection: $eyeStyle) {
+                        Text("Small").tag("small")
+                        Text("Medium").tag("round")
+                        Text("Big").tag("big")
                     }
                     .pickerStyle(.segmented)
                     HStack(spacing: 14) {
@@ -91,15 +87,7 @@ struct PetCustomizeSheet: View {
                     }
                     LabeledContent("Width") { Slider(value: $width, in: 0.8...1.25) }
                     LabeledContent("Height") { Slider(value: $height, in: 0.8...1.25) }
-                    LabeledContent("Liveliness") {
-                        Slider(value: $activity, in: 0.25...3) {
-                            EmptyView()
-                        } minimumValueLabel: {
-                            Text("Calm").font(.caption)
-                        } maximumValueLabel: {
-                            Text("Lively").font(.caption)
-                        }
-                    }
+                    LabeledContent("Hand length") { Slider(value: $handLength, in: 0.65...1.4) }
                 }
                 .formStyle(.columns)
             }
@@ -121,14 +109,6 @@ struct PetCustomizeSheet: View {
         .onAppear(perform: load)
     }
 
-    // A color well with its name after it.
-    private func well(_ title: String, _ color: Binding<Color>) -> some View {
-        HStack(spacing: 6) {
-            ColorPicker(title, selection: color, supportsOpacity: false).labelsHidden()
-            Text(title).font(.callout).foregroundStyle(.secondary)
-        }
-    }
-
     // What's chosen, as the pet would look.
     private var look: PetLook {
         var l = PetLook()
@@ -137,7 +117,7 @@ struct PetCustomizeSheet: View {
         l.width = CGFloat(width); l.height = CGFloat(height)
         l.belly = belly; l.shine = shine
         l.top = top; l.eyes = eyeStyle; l.cheeks = cheeks
-        l.activity = activity
+        l.handLength = CGFloat(handLength)
         return l
     }
 
@@ -145,17 +125,17 @@ struct PetCustomizeSheet: View {
     private var file: PetFile {
         Self.makeFile(base: PetLook.file(from), name: name, colors: colors, body: NSColor(body_), top: NSColor(topColor),
                       eyes: NSColor(eyes), cheekColor: NSColor(cheekColor), width: width, height: height, belly: belly, shine: shine,
-                      topKind: top, eyeStyle: eyeStyle, cheeks: cheeks, activity: activity)
+                      topKind: top, eyeStyle: eyeStyle, cheeks: cheeks, handLength: handLength)
     }
 
     static func makeFile(base: PetFile?, name: String, colors: [String: String], body: NSColor, top topColor: NSColor, eyes: NSColor,
                          cheekColor: NSColor, width: Double, height: Double, belly: Bool, shine: Bool, topKind top: String,
-                         eyeStyle: String, cheeks: Bool, activity: Double) -> PetFile {
+                         eyeStyle: String, cheeks: Bool, activity: Double? = nil, handLength: Double = 1) -> PetFile {
         var f = base ?? PetFile()
         f.format = 1
         f.name = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(30))
         var c = colors
-        if let base = body.usingColorSpace(.sRGB) {
+        if let base = body.usingColorSpace(.sRGB), base.hex != colors["bodyBottom"]?.uppercased() {
             c["bodyBottom"] = base.hex
             c["bodyTop"] = base.mixed(with: .white, 0.55).hex
             c["outline"] = base.shade(brightness: 0.8, saturation: 1.15).hex
@@ -163,18 +143,18 @@ struct PetCustomizeSheet: View {
             c["feet"] = base.shade(brightness: 0.9, saturation: 1.12).hex
             c["belly"] = base.mixed(with: .white, 0.85).hex
         }
-        if let t = topColor.usingColorSpace(.sRGB) {
+        if let t = topColor.usingColorSpace(.sRGB), t.hex != colors["top"]?.uppercased() {
             c["top"] = t.hex
             c["topAccent"] = t.shade(brightness: 0.82, saturation: 1.1).hex
         }
         if let e = eyes.usingColorSpace(.sRGB) { c["eyes"] = e.hex }
         if let k = cheekColor.usingColorSpace(.sRGB) { c["cheeks"] = k.hex }
         f.colors = c
-        f.body = PetFile.BodyFile(width: (width * 100).rounded() / 100, height: (height * 100).rounded() / 100, belly: belly, shine: shine)
+        f.body = PetFile.BodyFile(width: (width * 100).rounded() / 100, height: (height * 100).rounded() / 100, belly: belly, shine: shine, handLength: (handLength * 100).rounded() / 100)
         f.top = top
         f.eyes = eyeStyle
         f.cheeks = cheeks
-        f.activity = (activity * 100).rounded() / 100
+        if let activity { f.activity = (activity * 100).rounded() / 100 }
         return f
     }
 
@@ -193,7 +173,7 @@ struct PetCustomizeSheet: View {
         eyes = Color(hex: l.colors["eyes"] ?? "") ?? .black
         cheekColor = Color(hex: l.colors["cheeks"] ?? "") ?? .pink
         top = l.top; eyeStyle = l.eyes; cheeks = l.cheeks; belly = l.belly; shine = l.shine
-        width = Double(l.width); height = Double(l.height); activity = l.activity
+        width = Double(l.width); height = Double(l.height); handLength = Double(l.handLength)
     }
 
     private func apply(_ preset: (String, String, String)) {
@@ -218,31 +198,39 @@ struct PetCustomizeSheet: View {
 // The pet as it would look, breathing and blinking, its top swaying.
 struct PetPreview: View {
     let look: PetLook
+    var reaction = Date.distantPast
+    var energy: CGFloat = 1
+    var clearance: CGFloat = 9
+    var active = true
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
-            let p = Self.pose(context.date.timeIntervalSinceReferenceDate)
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !active)) { context in
+            let p = Self.pose(context.date.timeIntervalSinceReferenceDate,
+                              reactingFor: context.date.timeIntervalSince(reaction), energy: energy)
             ZStack(alignment: .bottom) {
                 Ellipse()
                     .fill(RadialGradient(colors: [.black.opacity(0.2), .clear], center: .center, startRadius: 0, endRadius: 40))
                     .frame(width: 92, height: 16)
                     .offset(y: -6)
                 PetCreature(p: p, look: look, c: look.palette)
-                    .scaleEffect(0.9, anchor: .bottom)
-                    .offset(y: -14)
+                    .scaleEffect(look.top == "bunnyEars" ? 0.82 : 0.9, anchor: .bottom)
+                    .offset(y: -clearance - p.bob)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
     }
 
-    static func pose(_ t: Double) -> PetPose {
+    static func pose(_ t: Double, reactingFor: Double = .infinity, energy: CGFloat = 1) -> PetPose {
         var p = PetPose()
         p.time = t
         p.squash = CGFloat(sin(t * 2.4)) * 0.022
         // A blink every 3 s; a happy moment every 6 s.
         let b = t.truncatingRemainder(dividingBy: 3)
         if b < 0.16 { p.lid = CGFloat(abs(b - 0.08) / 0.08) }
-        let j = bell(t.truncatingRemainder(dividingBy: 6) / 1.2)
+        let reaction = bell(reactingFor / 0.95)
+        let j = max(reaction, bell(t.truncatingRemainder(dividingBy: 6) / 1.2) * min(1, energy))
+        p.sprout = CGFloat(sin(t * 2)) * 5 * energy
+        p.bob = reaction * (3 + 5 * energy)
         p.joy = j; p.smile = 0.4 + 0.5 * j; p.mouth = 0.4 * j; p.armL = 60 * j; p.armR = 60 * j
         p.blush = 0.35 + 0.4 * j
         return p
