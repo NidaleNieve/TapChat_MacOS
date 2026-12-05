@@ -363,21 +363,15 @@ enum CodeToken {
         }
     }
 
-    // (light, dark), close to Xcode's default themes.
-    private static func pair(_ light: UInt32, _ dark: UInt32) -> NSColor {
-        func c(_ v: UInt32) -> NSColor {
-            NSColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255, blue: CGFloat(v & 0xFF) / 255, alpha: 1)
-        }
-        let l = c(light), d = c(dark)
-        return NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? d : l }
-    }
-    private static let keywordColor = pair(0x9B2393, 0xFC5FA3)
-    private static let stringColor = pair(0xC41A16, 0xFC6A5D)
-    private static let numberColor = pair(0x1C00CF, 0xD0BF69)
-    private static let commentColor = pair(0x5D6C79, 0x7F8C98)
-    private static let typeColor = pair(0x0B4F79, 0x5DD8FF)
-    private static let functionColor = pair(0x326D74, 0x67B7A4)
-    private static let attributeColor = pair(0x815F03, 0xBF8555)
+    // Light+/Dark+-style syntax colors. Keep strings distinct from line
+    // comments, including Python's triple-quoted strings and docstrings.
+    private static let keywordColor = dynamicColor(0x0000FF, 0x569CD6)
+    private static let stringColor = dynamicColor(0xA31515, 0xCE9178)
+    private static let numberColor = dynamicColor(0x098658, 0xB5CEA8)
+    private static let commentColor = dynamicColor(0x008000, 0x83A46B)
+    private static let typeColor = dynamicColor(0x267F99, 0x4EC9B0)
+    private static let functionColor = dynamicColor(0x795E26, 0xDCDCAA)
+    private static let attributeColor = dynamicColor(0x795E26, 0xD7BA7D)
 }
 
 enum CodeScanner {
@@ -397,7 +391,7 @@ enum CodeScanner {
 
     private static let cFamily = Set("if else for while do switch case default break continue return goto sizeof typedef struct union enum static const extern void int char short long float double signed unsigned bool true false NULL nullptr auto register volatile inline class public private protected virtual template typename namespace using new delete this throw try catch operator friend".split(separator: " ").map(String.init))
     private static let swift = Set("let var func if else guard for in while repeat return break continue switch case default where class struct enum protocol extension import init deinit self Self super nil true false try catch throw throws rethrows async await do defer is as some any static private fileprivate internal public open final override mutating lazy weak unowned inout typealias associatedtype subscript get set willSet didSet convenience required optional indirect".split(separator: " ").map(String.init))
-    private static let python = Set("def class return if elif else for while in not and or is None True False import from as with try except finally raise pass break continue lambda yield global nonlocal assert del async await match case self print len range".split(separator: " ").map(String.init))
+    private static let python = Set("def class return if elif else for while in not and or is None True False import from as with try except finally raise pass break continue lambda yield global nonlocal assert del async await match case".split(separator: " ").map(String.init))
     private static let js = Set("function const let var if else for while do return break continue switch case default new delete typeof instanceof in of class extends super this null undefined true false try catch finally throw async await yield import export from as interface type enum implements public private protected readonly static void any number string boolean never unknown keyof".split(separator: " ").map(String.init))
     private static let rust = Set("fn let mut const static if else match for while loop in return break continue struct enum impl trait pub use mod crate self Self super as where ref move dyn unsafe async await true false Some None Ok Err type".split(separator: " ").map(String.init))
     private static let go = Set("func var const type struct interface map chan package import if else for range return break continue switch case default go defer select fallthrough nil true false make new len append".split(separator: " ").map(String.init))
@@ -448,6 +442,7 @@ enum CodeScanner {
 
     private static func scan(_ s: [UInt16], from: Int, language: String, lower: String, keyed: Bool) -> [(NSRange, CodeToken)] {
         let l = lang(language)
+        let isPython = ["python", "py", "python3"].contains(lower)
         let sqlCase = l.keywords == sql
         let lineU = l.lineU, blockU = l.blockU
         var out: [(NSRange, CodeToken)] = []
@@ -472,7 +467,7 @@ enum CodeScanner {
             // Comments.
             if let lc = lineU.first(where: { starts($0, at: i) }) {
                 // "#" in a URL-ish or "#if": only when it starts a comment for real.
-                if lc == [35], i > 0, isIdent(s[i - 1]) { i += 1; continue }
+                if !isPython, lc == [35], i > 0, isIdent(s[i - 1]) { i += 1; continue }
                 var j = i + lc.count
                 while j < n, s[j] != 10 { j += 1 }
                 out.append((NSRange(location: i, length: j - i), .comment)); i = j; continue

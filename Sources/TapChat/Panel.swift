@@ -473,10 +473,15 @@ final class PanelController: NSObject, NSWindowDelegate {
     // MARK: Resizing by the edges
 
     func resize(_ edge: ResizeEdge, _ phase: ResizePhase) {
-        let mouse = NSEvent.mouseLocation
+        resize(edge, phase, mouse: NSEvent.mouseLocation)
+    }
+
+    func resize(_ edge: ResizeEdge, _ phase: ResizePhase, mouse: NSPoint) {
+        let changesWidth = !edge.isDisjoint(with: [.left, .right])
         switch phase {
         case .began:
             drag = (edge, panel.frame, mouse)
+            if changesWidth { model.onWidthResize?(.began) }
         case .changed:
             guard let d = drag else { return }
             var f = d.frame
@@ -505,8 +510,10 @@ final class PanelController: NSObject, NSWindowDelegate {
             panel.setFrame(f.integral, display: true)
             adjusting = false
             model.canvasHeight = f.height - m2
+            if changesWidth { model.onWidthResize?(.changed) }
         case .ended:
             drag = nil
+            if changesWidth { model.onWidthResize?(.ended) }
             let f = panel.frame
             guard !isSide else { return updatePassThrough() }
             Settings.storedWidth = Double(f.width - 2 * shadowMargin)

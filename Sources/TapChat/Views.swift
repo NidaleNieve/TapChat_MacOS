@@ -1649,6 +1649,7 @@ final class WheelClock {
 }
 
 struct MessagesView: View {
+    private static let rowSpacing: CGFloat = 18
     @Bindable var model: ChatModel
     // Following the answer only while scrolled to the bottom.
     @State private var atBottom = true
@@ -1664,7 +1665,8 @@ struct MessagesView: View {
     @State private var followPausedUntil = Date.distantPast
     // The question rail: the question at the top of the view, and whether
     // the chat is long enough to scroll at all.
-    @State private var visibleIds: [UUID] = []
+    @State private var reading = MessageReadingPosition()
+    @State private var currentQuestion: UUID?
     @State private var scrollable = false
 
     private struct ScrollState: Equatable {
@@ -1690,27 +1692,39 @@ struct MessagesView: View {
         let tail = msgs[i...]
         // Rows not measured yet count with a typical height, so the room
         // doesn't jump a frame later when they are.
-        let used = tail.reduce(CGFloat(0)) { $0 + (heights[$1.id] ?? ($1.role == .user ? 40 : 24)) } + CGFloat(tail.count) * 18
+        let used = tail.reduce(CGFloat(0)) { $0 + (heights[$1.id] ?? ($1.role == .user ? 40 : 24)) } + CGFloat(tail.count) * Self.rowSpacing
         return max(10, viewport * 0.55 - used)
     }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
+                LazyVStack(alignment: .leading, spacing: Self.rowSpacing) {
                     ForEach(model.chat.messages) { m in
                         MessageRow(model: model, message: m).id(m.id)
-                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heights[m.id] = $0 }
+                            .onGeometryChange(for: MessageReadingPosition.Row.self) { geometry in
+                                MessageReadingPosition.Row(
+                                    frame: geometry.frame(in: .scrollView(axis: .vertical)),
+                                    viewportWidth: geometry.bounds(of: .scrollView(axis: .vertical))?.width ?? 0
+                                )
+                            } action: { row in
+                                reading.rows[m.id] = row
+                                if heights[m.id] != row.frame.height { heights[m.id] = row.frame.height }
+                                refreshQuestion()
+                            }
+                            .onDisappear {
+                                reading.rows[m.id] = nil
+                                refreshQuestion()
+                            }
                             .transition(.opacity)
                     }
                     Color.clear.frame(height: room).id("bottom")
                 }
-                .scrollTargetLayout()
+                .background(MessageScrollViewProbe(position: reading).frame(width: 0, height: 0))
                 .padding(.horizontal, 20)
                 .padding(.top, 14)
             }
             .scrollIndicators(.never)
-            .onScrollTargetVisibilityChange(idType: UUID.self, threshold: 0.05) { visibleIds = $0 }
             .mask(EdgeFade(size: 14))
             // Find in the chat (⌘F).
             .overlay(alignment: .topTrailing) {
@@ -1768,6 +1782,7 @@ struct MessagesView: View {
                 let canScroll = state.offset + state.fromBottom > room + 20
                 if canScroll != scrollable { withAnimation(.easeOut(duration: 0.2)) { scrollable = canScroll } }
                 updateJump()
+                refreshQuestion()
             }
             // Back to the bottom, once scrolled up a bit.
             .overlay(alignment: .bottom) {
@@ -1792,9 +1807,27 @@ struct MessagesView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.85)))
                 }
             }
-            .onAppear { proxy.scrollTo("bottom", anchor: .bottom); wheel.start() }
+            .onAppear {
+                proxy.scrollTo("bottom", anchor: .bottom)
+                wheel.start()
+                model.onWidthResize = { phase in
+                    switch phase {
+                    case .began:
+                        reading.capture(viewport: viewport, fromBottom: fromBottom, lastID: model.chat.messages.last?.id, room: room + Self.rowSpacing)
+                    case .changed:
+                        reading.scheduleRestore(using: proxy, wheel: wheel, room: { room + Self.rowSpacing })
+                    case .ended:
+                        reading.scheduleRestore(using: proxy, wheel: wheel, room: { room + Self.rowSpacing }, finishing: true)
+                    }
+                }
+            }
             .onChange(of: model.isRunning) { updateJump() }
-            .onDisappear { wheel.stop() }
+            .onChange(of: model.questionRail) { refreshQuestion() }
+            .onDisappear {
+                wheel.stop()
+                reading.cancelRestore()
+                model.onWidthResize = nil
+            }
             // A reply clicked: to its quote (about where it is in the message).
             .onChange(of: model.flash?.token) {
                 guard let f = model.flash, let m = model.chat.messages.first(where: { $0.id == f.id }) else { return }
@@ -1818,11 +1851,16 @@ struct MessagesView: View {
             }
             .onChange(of: model.revealed) {
                 // Not in the middle of a scroll of yours (the wheel or trackpad just moved).
-                if atBottom, Date().timeIntervalSince(wheel.last) > 0.25, Date() >= followPausedUntil {
+                if atBottom, reading.anchor == nil, Date().timeIntervalSince(wheel.last) > 0.25, Date() >= followPausedUntil {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
-            .onChange(of: model.chat.id) { atBottom = true; proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: model.chat.id) {
+                reading.cancelRestore()
+                atBottom = true
+                proxy.scrollTo("bottom", anchor: .bottom)
+                refreshQuestion()
+            }
             // An approval card opening or closing changes the room below:
             // stay with the end of the answer, never left in empty space.
             .onChange(of: model.approval?.id) {
@@ -1843,18 +1881,26 @@ struct MessagesView: View {
         return UnitPoint(x: 0.5, y: room > margin * 1.5 ? margin / room : 0)
     }
 
-    // The question being read: the first one in view, or, inside a long
-    // answer, the one it answers. At the end of the chat (its last message
-    // in view), the last question, however many short ones fit above it.
-    private var currentQuestion: UUID? {
-        let msgs = model.chat.messages
-        let visible = Set(visibleIds)
-        if let last = msgs.last, visible.contains(last.id) {
-            return msgs.last(where: { $0.role == .user })?.id
+    // Coalesce row and scroll geometry callbacks from the same layout pass.
+    private func refreshQuestion() {
+        guard !reading.questionRefreshPending else { return }
+        reading.questionRefreshPending = true
+        DispatchQueue.main.async {
+            reading.questionRefreshPending = false
+            guard model.questionRail else { return }
+            let messages = model.chat.messages
+            guard let id = reading.firstVisible(in: viewport)?.id,
+                  let index = messages.firstIndex(where: { $0.id == id }) else {
+                currentQuestion = nil
+                return
+            }
+            let endGap = messages.last.flatMap {
+                reading.endGap(lastID: $0.id, room: room + Self.rowSpacing, viewport: viewport)
+            }
+            let question = (endGap ?? .infinity) <= 2 ? messages.last(where: { $0.role == .user })?.id
+                : messages[...index].last(where: { $0.role == .user })?.id
+            if currentQuestion != question { currentQuestion = question }
         }
-        guard let first = msgs.firstIndex(where: { visible.contains($0.id) }) else { return nil }
-        return msgs[...first].last(where: { $0.role == .user })?.id
-            ?? msgs[first...].first(where: { $0.role == .user })?.id
     }
 }
 

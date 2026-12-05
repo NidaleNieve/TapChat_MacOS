@@ -149,6 +149,7 @@ final class ChatModel {
     // Bumped to put the cursor in the composer.
     var focusToken = 0
 
+    @ObservationIgnored var onWidthResize: ((ResizePhase) -> Void)?
     @ObservationIgnored var onLayoutChange: (() -> Void)?
     @ObservationIgnored var onHide: (() -> Void)?
     @ObservationIgnored var openSettings: (() -> Void)?

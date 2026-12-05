@@ -358,11 +358,15 @@ extension MDBlock {
             let out = NSMutableAttributedString()
             for (i, line) in lines.enumerated() {
                 let p = paragraphStyle(spacing: i == lines.count - 1 ? 10 : 0, before: i == 0 ? 28 : 0, lineSpacing: 2)
-                p.firstLineHeadIndent = 12
-                p.headIndent = 12
-                p.tailIndent = -12
+                p.firstLineHeadIndent = CodeLayout.padding
+                p.tabStops = CodeLayout.tabs
+                p.defaultTabInterval = CodeLayout.columnWidth * 4
+                // Leave enough room to wrap even deeply nested code in a
+                // narrow chat. This is layout only. Copy keeps the raw code.
+                p.headIndent = CodeLayout.padding + CodeLayout.columnWidth * CGFloat(min(16, codeIndentation(line)))
+                p.tailIndent = -CodeLayout.padding
                 out.append(NSAttributedString(string: line + (i < lines.count - 1 ? "\n" : ""), attributes: [
-                    .font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular),
+                    .font: CodeLayout.font,
                     .foregroundColor: ChatStyle.answerText,
                     .paragraphStyle: p,
                     .tapChatCode: info,
@@ -379,6 +383,28 @@ extension MDBlock {
             return out
         }
     }
+}
+
+private enum CodeLayout {
+    static let padding: CGFloat = 12
+    static let font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+    static let columnWidth = (" " as NSString).size(withAttributes: [.font: font]).width
+
+    // TextKit's default tabs start at x=0. Start these at the code padding
+    // so tabs and spaces line up with the same continuation indent.
+    static let tabs = (1...32).map {
+        NSTextTab(textAlignment: .left, location: padding + columnWidth * 4 * CGFloat($0))
+    }
+}
+
+private func codeIndentation(_ line: String) -> Int {
+    var columns = 0
+    for unit in line.utf8 {
+        if unit == 32 { columns += 1 }
+        else if unit == 9 { columns += 4 - columns % 4 }
+        else { break }
+    }
+    return columns
 }
 
 extension NSAttributedString.Key {
