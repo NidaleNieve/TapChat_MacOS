@@ -58,12 +58,14 @@ final class MessageReadingPosition {
 
     func scheduleRestore(using proxy: ScrollViewProxy, wheel: WheelClock, room: @escaping () -> CGFloat, finishing: Bool = false) {
         guard let anchor else { return }
+        if !finishing, restore != nil { return }
         restore?.cancel()
         restore = Task { @MainActor in
+            defer { if !Task.isCancelled { restore = nil } }
             // Wait for the new width to lay out. On release, allow a few
             // additional passes for LazyVStack's estimated heights to settle.
-            for attempt in 0..<(finishing ? 10 : 1) {
-                try? await Task.sleep(for: .milliseconds(attempt == 0 ? 24 : 55))
+            for attempt in 0..<(finishing ? 10 : 2) {
+                try? await Task.sleep(for: .milliseconds(finishing ? (attempt == 0 ? 24 : 55) : (attempt == 0 ? 8 : 16)))
                 guard !Task.isCancelled else { return }
                 guard wheel.last < capturedAt else { cancelRestore(); return }
                 switch anchor {

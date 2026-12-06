@@ -27,6 +27,7 @@ struct PetFile: Codable {
         var belly: Bool?
         var shine: Bool?
         var handLength: Double? = nil
+        var feetSize: Double? = nil
     }
 }
 
@@ -36,6 +37,7 @@ struct PetLook: Equatable {
     var colors: [String: String] = PetLook.defaultColors
     var width: CGFloat = 1, height: CGFloat = 1
     var handLength: CGFloat = 1
+    var feetSize: CGFloat = 1
     var belly = true, shine = true
     var top = "sprout"
     var eyes = "round"
@@ -231,6 +233,10 @@ struct PetLook: Equatable {
                 if (0.65...1.4).contains(length) { look.handLength = CGFloat(length) }
                 else { problems.append("Hand length must be between 0.65 and 1.4.") }
             }
+        }
+        if let size = file.body?.feetSize {
+            if (0.65...1.4).contains(size) { look.feetSize = CGFloat(size) }
+            else { problems.append("Feet size must be between 0.65 and 1.4.") }
         }
         if let top = file.top {
             if tops.contains(where: { $0.0 == top }) { look.top = top } else { problems.append("\"top\": \"\(top)\" isn't one of \(tops.map(\.0).joined(separator: ", ")).") }

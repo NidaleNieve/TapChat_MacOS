@@ -2777,7 +2777,7 @@ struct PetCreature: View {
                 let s = CGFloat(side)
                 Ellipse()
                     .fill(LinearGradient(colors: [c.limb, c.foot], startPoint: .top, endPoint: .bottom))
-                    .frame(width: 21, height: 11)
+                    .frame(width: 21 * look.feetSize, height: 11 * look.feetSize)
                     .rotationEffect(.degrees(Double(p.swing * (1 + s * 0.15) + s * 8 * p.dangle)), anchor: .top)
                     .offset(x: (s * 18 * look.width * sx + p.swing * 0.25) * max(0.3, abs(turnCos)), y: -(side < 0 ? p.footL : p.footR) + p.dangle * 7)
             }
@@ -2792,7 +2792,7 @@ struct PetCreature: View {
                     let length = side > 0 ? arm + (46 - arm) * p.rope : arm
                     Capsule()
                         .fill(LinearGradient(colors: [c.limb, c.foot], startPoint: .top, endPoint: .bottom))
-                        .frame(width: 11, height: length)
+                        .frame(width: 11 * (1 + (look.handLength - 1) * 0.4), height: length)
                         .rotationEffect(.degrees(Double(-s * (38 + raise))), anchor: .top)
                         .offset(x: s * (w / 2 - 2), y: -2.5 + length / 2)
                 }

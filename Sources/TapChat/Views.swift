@@ -1660,7 +1660,6 @@ struct MessagesView: View {
     @State private var showJump = false
     @State private var fromBottom: CGFloat = 0
     @State private var viewport: CGFloat = 0
-    @State private var resizeWidth: CGFloat?
     @State private var heights: [UUID: CGFloat] = [:]
     // After sending, one smooth scroll runs; following the answer waits for it.
     @State private var followPausedUntil = Date.distantPast
@@ -1724,9 +1723,7 @@ struct MessagesView: View {
                 .background(MessageScrollViewProbe(position: reading).frame(width: 0, height: 0))
                 .padding(.horizontal, 20)
                 .padding(.top, 14)
-                // Hold wrapping steady through the drag. The scroll viewport
-                // still tracks the window and clips the old layout as needed.
-                .frame(width: resizeWidth, alignment: .leading)
+
             }
             .scrollIndicators(.never)
             .mask(EdgeFade(size: 14))
@@ -1818,11 +1815,9 @@ struct MessagesView: View {
                     switch phase {
                     case .began:
                         reading.capture(viewport: viewport, fromBottom: fromBottom, lastID: model.chat.messages.last?.id, room: room + Self.rowSpacing)
-                        resizeWidth = reading.scrollView?.contentView.bounds.width
                     case .changed:
-                        break
+                        reading.scheduleRestore(using: proxy, wheel: wheel, room: { room + Self.rowSpacing })
                     case .ended:
-                        resizeWidth = nil
                         reading.scheduleRestore(using: proxy, wheel: wheel, room: { room + Self.rowSpacing }, finishing: true)
                     }
                 }

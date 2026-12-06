@@ -8,7 +8,7 @@ enum CodeTheme: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .editor: "Light+ / Dark+"
+        case .editor: "VS Code"
         case .xcode: "Xcode"
         case .custom: "Imported"
         }

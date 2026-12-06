@@ -217,6 +217,10 @@ struct OnboardingView: View {
             VStack(spacing: 8) {
                 choice("Menu bar icon", "menubar.rectangle", $state.menuBar)
                     .onChange(of: state.menuBar) { menuBar(state.menuBar) }
+                if !state.menuBar {
+                    Text("Hold Option in the model menu to open Settings.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 choice("Haptic feedback", "hand.tap", $state.haptics)
                     .onChange(of: state.haptics) { Settings.haptics = state.haptics }
             }

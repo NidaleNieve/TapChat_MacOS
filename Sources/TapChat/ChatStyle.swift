@@ -283,21 +283,9 @@ struct ChatColorSettings: View {
                 .pickerStyle(.segmented)
                 .fixedSize()
             }
-            Toggle(isOn: $style.codeColors) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Colored code")
-                    Text("Keywords, strings, numbers and comments in code blocks, each in its own color.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
+            Toggle("Colored code", isOn: $style.codeColors)
             if style.codeColors { CodeThemeSettings() }
-            Toggle(isOn: $style.colorfulText) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Tinted headings")
-                    Text("Headings, list markers and quote bars take a soft tint of \(style.color == .gray ? "your accent color" : "your messages' color").")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
+            Toggle("Tinted headings", isOn: $style.colorfulText)
             ChatColorPreview()
                 .listRowInsets(EdgeInsets())
         }

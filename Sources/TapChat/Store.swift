@@ -494,7 +494,7 @@ final class ModelCatalog {
         refresh()
     }
 
-    func refresh() {
+    func refresh(completion: (([Provider]) -> Void)? = nil) {
         var claude: [ModelOption]?
         var codex: [ModelOption]?
         let group = DispatchGroup()
@@ -503,7 +503,9 @@ final class ModelCatalog {
         group.enter()
         fetchCodexModels { codex = $0; group.leave() }
         group.notify(queue: .main) { [self] in
-            guard claude != nil || codex != nil else { return }
+            let refreshed: [Provider] = [claude == nil ? nil : .claude, codex == nil ? nil : .codex].compactMap { $0 }
+            defer { completion?(refreshed) }
+            guard !refreshed.isEmpty else { return }
             let keepClaude = models.filter { $0.provider == .claude }
             let keepCodex = models.filter { $0.provider == .codex }
             models = (claude ?? keepClaude) + (codex ?? keepCodex)
@@ -561,6 +563,13 @@ final class ModelCatalog {
 
     private func fetchCodexModels(_ done: @escaping ([ModelOption]?) -> Void) {
         guard let bin = CodexRunner.shared.binary else { return done(nil) }
+        var finished = false
+        let finish: ([ModelOption]?) -> Void = { models in
+            guard !finished else { return }
+            finished = true
+            done(models)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { finish(nil) }
         DispatchQueue.global(qos: .utility).async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: bin)
@@ -572,8 +581,11 @@ final class ModelCatalog {
             p.standardError = FileHandle.nullDevice
             var models: [ModelOption]?
             if (try? p.run()) != nil {
+                let timeout = DispatchWorkItem { if p.isRunning { p.terminate() } }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20, execute: timeout)
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
+                timeout.cancel()
                 let list = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["models"] as? [[String: Any]] ?? []
                 models = list.compactMap { m in
                     guard let slug = m["slug"] as? String, m["visibility"] as? String == "list" else { return nil }
@@ -584,7 +596,7 @@ final class ModelCatalog {
                 }
                 if models?.isEmpty == true { models = nil }
             }
-            DispatchQueue.main.async { done(models) }
+            DispatchQueue.main.async { finish(models) }
         }
     }
 }

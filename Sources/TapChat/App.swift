@@ -500,7 +500,18 @@ struct SettingsView: View {
     @State private var petLook = PetLook.selected
     @State private var petLibrary: [(id: String, name: String)] = []
     @State private var creatingPet = false
-    @State private var customizingPet = false
+    @State private var petEditor: PetEditor?
+    @State private var pickingPet = false
+    @State private var petSwitch: Task<Void, Never>?
+    @State private var petFarewell: Date?
+    @State private var refreshingModels = false
+    @State private var modelRefreshStatus: String?
+
+    private struct PetEditor: Identifiable {
+        let id = UUID()
+        let from: String
+        var creating = false
+    }
     @State private var sideKnowsMain = Settings.sideKnowsMain
     @State private var petEnergy = PetEnergy.current
     @State private var previewLook = PetLook.current
@@ -587,9 +598,10 @@ struct SettingsView: View {
     // Settings in tabs, each short (it had become one long list): General,
     // Appearance, Chat, Pet and Advanced. The last tab shown opens again.
     @AppStorage("settingsTab") private var tab = "general"
-    private static let tabs: [(id: String, title: String)] = [
-        ("general", "General"), ("appearance", "Appearance"), ("chat", "Chat"),
-        ("pet", "Pet"), ("advanced", "Advanced"),
+    private static let tabs: [(id: String, title: String, icon: String)] = [
+        ("general", "General", "gearshape"), ("appearance", "Appearance", "paintbrush"),
+        ("chat", "Chat", "bubble.left.and.text.bubble.right"), ("pet", "Pet", "pawprint"),
+        ("advanced", "Advanced", "wrench.and.screwdriver"),
     ]
 
     var body: some View {
@@ -598,26 +610,21 @@ struct SettingsView: View {
                 ForEach(Self.tabs, id: \.id) { item in
                     let selected = tab == item.id
                     Button { tab = item.id } label: {
-                        Text(item.title)
-                            .font(.system(size: 12, weight: selected ? .semibold : .medium))
-                            .foregroundStyle(selected ? Color.primary : Color.secondary)
-                            .padding(.horizontal, 12)
-                            .frame(height: 26)
-                            .background {
-                                if selected {
-                                    Capsule().fill(Color.primary.opacity(0.11))
-                                }
-                            }
-                            .contentShape(Capsule())
+                        VStack(spacing: 2) {
+                            Image(systemName: item.icon).font(.system(size: 13))
+                            Text(item.title).font(.system(size: 10, weight: selected ? .semibold : .medium))
+                        }
+                        .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                        .frame(width: 70, height: 36)
+                        .background(RoundedRectangle(cornerRadius: 7)
+                            .fill(Color.primary.opacity(selected ? 0.08 : 0)))
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
-            .padding(3)
-            .background(.regularMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
-            .padding(.vertical, 6)
+            .padding(.vertical, 4)
             .frame(maxWidth: .infinity)
             .background(Color(nsColor: .windowBackgroundColor))
             Divider()
@@ -631,13 +638,22 @@ struct SettingsView: View {
         }
         .onChange(of: tab) { onPetTabChange() }
         .onReceive(NotificationCenter.default.publisher(for: PetLook.changed)) { _ in
-            previewLook = PetLook.current
-            petReaction = Date()
+            let next = PetLook.current
+            guard next != previewLook else { return }
+            petSwitch?.cancel()
+            petFarewell = Date()
+            petSwitch = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(650))
+                guard !Task.isCancelled else { return }
+                previewLook = next
+                petFarewell = nil
+                petReaction = Date()
+            }
         }
         .sheet(isPresented: $showMemories) { MemoriesSheet() }
         .sheet(isPresented: $creatingPet) { CreatePetSheet() }
-        .sheet(isPresented: $customizingPet) {
-            PetCustomizeSheet(from: petLook) { id in
+        .sheet(item: $petEditor) { editor in
+            PetCustomizeSheet(from: editor.from, creating: editor.creating) { id in
                 petLibrary = PetLook.library()
                 // Saved over the one in use: shown again (the pet notices).
                 if petLook == id { PetLook.selected = id } else { petLook = id }
@@ -903,38 +919,46 @@ struct SettingsView: View {
                         onPetChange(petOn)
                         if petOn { petLibrary = PetLook.library() }
                     }
-                if petOn {
-                    PetPreview(look: previewLook, reaction: petReaction, energy: petEnergy.factor,
-                               clearance: 15, active: !customizingPet && !creatingPet)
-                        .frame(height: 112)
-                        .frame(maxWidth: .infinity)
-                        .accessibilityHidden(true)
-                }
             }
             if petOn {
                 Section("Appearance") {
-                    Picker("Pet design", selection: $petLook) {
-                        Text("Sprout").tag("")
-                        ForEach(petLibrary, id: \.id) { Text($0.name).tag($0.id) }
-                    }
-                    .onChange(of: petLook) { PetLook.selected = petLook }
                     HStack {
-                        Button("Customize…") { customizingPet = true }
-                        Menu("Add Pet") {
-                            Button("Create Pet with AI…") { creatingPet = true }
-                            Button("Import Pet File…") { importPet() }
+                        Button("Customize…") { petEditor = PetEditor(from: petLook) }
+                        Button("Import Pet…") { importPet() }
+                        Menu {
+                            Button("Create with AI…") { creatingPet = true }
+                        } label: {
+                            Text("Create Pet…")
+                        } primaryAction: {
+                            petEditor = PetEditor(from: "", creating: true)
                         }
                         .fixedSize()
+                    }
+                    LabeledContent("Pet design") {
+                        Button {
+                            pickingPet.toggle()
+                        } label: {
+                            Label(petLibrary.first { $0.id == petLook }?.name ?? "Sprout (default)", systemImage: "chevron.up.chevron.down")
+                        }
+                        .popover(isPresented: $pickingPet, arrowEdge: .bottom) {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    petDesignOption("", name: "Sprout (default)")
+                                    ForEach(petLibrary, id: \.id) { petDesignOption($0.id, name: $0.name) }
+                                }
+                                .padding(8)
+                            }
+                            .frame(width: 215, height: min(250, CGFloat(petLibrary.count + 1) * 29 + 16))
+                        }
                         if !petLook.isEmpty {
-                            Spacer()
                             Button("Remove") {
                                 PetLook.remove(petLook)
                                 petLook = ""
                                 petLibrary = PetLook.library()
                             }
-                            .help("Remove \(previewLook.name)")
                         }
                     }
+                    .onChange(of: petLook) { PetLook.selected = petLook }
                 }
                 Section("Behavior") {
                     Picker("Activity frequency", selection: $petPace) {
@@ -946,6 +970,10 @@ struct SettingsView: View {
                     }
                     .onChange(of: petEnergy) { PetEnergy.current = petEnergy; petReaction = Date() }
                 }
+                PetPreview(look: previewLook, reaction: petReaction, energy: petEnergy.factor,
+                           active: petEditor == nil && !creatingPet, farewell: petFarewell)
+                    .frame(height: 106)
+                    .frame(maxWidth: .infinity)
             }
         }
         .formStyle(.grouped)
@@ -955,6 +983,23 @@ struct SettingsView: View {
             previewLook = PetLook.current
             petLibrary = PetLook.library()
         }
+    }
+
+    private func petDesignOption(_ id: String, name: String) -> some View {
+        Button {
+            petLook = id
+            pickingPet = false
+        } label: {
+            HStack {
+                Text(name)
+                Spacer()
+                if petLook == id { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 25)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var advanced: some View {
@@ -970,7 +1015,18 @@ struct SettingsView: View {
                 // One line: the check's result shows on its own button.
                 HStack {
                     Button("Set Up…", action: onSetup)
-                    Button("Refresh Models") { ModelCatalog.shared.refresh() }
+                    Button(refreshingModels ? "Checking…" : "Refresh Models") {
+                        refreshingModels = true
+                        modelRefreshStatus = nil
+                        ModelCatalog.shared.refresh { providers in
+                            refreshingModels = false
+                            modelRefreshStatus = providers.isEmpty ? "Couldn’t refresh models."
+                                : "Refreshed " + providers.map(\.name).joined(separator: " and ") + " models."
+                        }
+                    }
+                    .disabled(refreshingModels)
+                    if refreshingModels { ProgressView().controlSize(.small) }
+                    if let modelRefreshStatus { Text(modelRefreshStatus).font(.caption).foregroundStyle(.secondary) }
                     Spacer()
                     Button("Check for Updates") {
                         checkingTools = true
