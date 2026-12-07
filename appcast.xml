@@ -6,6 +6,17 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>TapChat</title>
         <item>
+            <title>0.6.0</title>
+            <pubDate>Mon, 07 Dec 2026 16:59:55 GMT</pubDate>
+            <sparkle:version>13</sparkle:version>
+            <sparkle:shortVersionString>0.6.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[Screenshots from the + menu, steadier chat resizing, collapsible long messages, new chat colors and code themes, and a livelier pet you can customize further.
+]]></description>
+            <enclosure url="https://github.com/NidaleNieve/TapChat_MacOS/releases/download/v0.6.0/TapChat-0.6.0-arm64.dmg" length="4736140" type="application/octet-stream" sparkle:edSignature="MYnh3zLdYSP6gZp3RXg3jmghNuqKWeUgmPSJ23pu0R/KrLFaaSysrgmudr70ku8dzfIdV4VhgT3v1idOX2CRAA=="/>
+        </item>
+        <item>
             <title>0.5.0</title>
             <pubDate>Tue, 17 Nov 2026 16:34:35 GMT</pubDate>
             <sparkle:version>12</sparkle:version>
@@ -74,6 +85,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: kN+Ox4CcRZapBqMOB7C/D1Cdoo3lAIRoBNkPgsepRYkaQ+XpsS+dzwrymg0OxL/SadH5MjQYrLEiKSwCufsjDQ==
-length: 5544
+edSignature: ZA5VCCD4dgH1xP6AlFy1eW7TG2oO8wRKPA+Fh320E60J7tvnY9+RdHdFUXAh3zuEfFIvhrKnBWNRXM7CT5gSBQ==
+length: 6447
 -->
