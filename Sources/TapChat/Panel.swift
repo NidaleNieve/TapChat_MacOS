@@ -209,7 +209,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         updatePassThrough()
     }
 
-    func hide() {
+    func hide(keepingSide: Bool = false) {
         guard panel.isVisible else { return }
         panel.orderOut(nil)
         model.selection = nil
@@ -223,15 +223,14 @@ final class PanelController: NSObject, NSWindowDelegate {
             parent?.panel.makeKey()
             return
         }
-        onHide?()
+        onHide?(keepingSide)
         Haptics.windowVisible = false
-        // Back to the app that was in front before.
-        NSApp.hide(nil)
+        if !keepingSide { NSApp.hide(nil) }
     }
-    // The main window hides: its side chat is put away with it (and back when it shows).
-    var onHide: (() -> Void)?
+
+    var onHide: ((Bool) -> Void)?
     var onShow: (() -> Void)?
-    // A side chat closed by its user (✕, Esc, the shortcut).
+    // A side chat dismissed by its own close controls.
     var onDismiss: (() -> Void)?
 
     // A side chat out of sight while the main window is hidden, kept as it is.

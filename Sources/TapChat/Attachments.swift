@@ -4,7 +4,7 @@ import PDFKit
 import UniformTypeIdentifiers
 
 enum Attachments {
-    private static let maxImageSide: CGFloat = 2048
+    static let maxImageSide: CGFloat = 2048
     private static let maxTextChars = 200_000
 
     // Several files at once, in parallel (each image is decoded and encoded

@@ -69,10 +69,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.toggleSideChat = { [weak self] in self?.toggleSideChat() }
         // The onboarding's arrow follows the glass as it opens into a chat or shrinks to the bar.
         model.onGlassChange = { [weak self] in self?.onboarding?.updateArrow() }
-        panel.onHide = { [weak self] in
+        model.onCloseButton = { [weak self] in self?.closeMainChat() }
+        panel.onHide = { [weak self] keepingSide in
             guard let self else { return }
-            self.side?.conceal()
             self.onboardingTimeout?.cancel()
+            guard !keepingSide else { return }
+            self.side?.conceal()
             guard self.onboarding != nil else { return }
             let close = DispatchWorkItem { [weak self] in
                 guard let self, !self.panel.panel.isVisible else { return }
@@ -123,13 +125,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // Trying it in the onboarding: the first press opens the bar (or
             // leaves it open, on a replay) and never hides it or the
             // onboarding; the bar glows so it's easy to find. Then as usual.
-            if let o = self.onboarding, o.waitingForShortcut, self.providerReady {
+            if let o = self.onboarding, o.waitingForShortcut, self.providerReady,
+               self.side?.panel.isVisible != true {
                 if !self.panel.panel.isVisible { self.panel.show() }
                 o.shortcutUsed()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.model.spotlight += 1 }
                 return
             }
-            if self.providerReady { self.panel.toggle() } else { self.showSetup() }
+            if !self.hideChatWindows() { self.openPanel() }
         }
         // First run, or both providers gone: setup.
         // First launch ever (nothing set up yet): setup, then the onboarding,
@@ -148,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 60) { ToolUpdates.updateIfDue() }
         }
-        OpenMenu.onShortcut = { [weak self] in self?.panel.hide() }
+        OpenMenu.onShortcut = { [weak self] in _ = self?.hideChatWindows() }
         if Settings.showInDock { NSApp.setActivationPolicy(.regular) }
         buildMainMenu()
         buildStatusItem()
@@ -400,6 +403,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func closeMainChat() {
+        let sideWindow = side?.panel
+        let keepingSide = sideWindow?.isVisible == true
+        panel.hide(keepingSide: keepingSide)
+        if keepingSide { sideWindow?.makeKey() }
+    }
+
+    private func hideChatWindows() -> Bool {
+        if panel.panel.isVisible {
+            panel.hide()
+        } else if let side, side.panel.isVisible {
+            side.conceal()
+            NSApp.hide(nil)
+        } else {
+            return false
+        }
+        return true
+    }
+
     @objc func closePanel() {
         if settingsWindow?.isKeyWindow == true {
             settingsWindow?.close()
@@ -501,7 +523,6 @@ struct SettingsView: View {
     @State private var petLibrary: [(id: String, name: String)] = []
     @State private var creatingPet = false
     @State private var petEditor: PetEditor?
-    @State private var pickingPet = false
     @State private var petSwitch: Task<Void, Never>?
     @State private var petFarewell: Date?
     @State private var refreshingModels = false
@@ -515,7 +536,7 @@ struct SettingsView: View {
     @State private var sideKnowsMain = Settings.sideKnowsMain
     @State private var petEnergy = PetEnergy.current
     @State private var previewLook = PetLook.current
-    @State private var petReaction = Date.distantPast
+    @State private var petReaction = PetPreviewReaction()
     @State private var petPace = PetPace.current
     @State private var questionRail = Settings.questionRail
     @State private var questionSummaries = Settings.questionSummaries
@@ -639,15 +660,19 @@ struct SettingsView: View {
         .onChange(of: tab) { onPetTabChange() }
         .onReceive(NotificationCenter.default.publisher(for: PetLook.changed)) { _ in
             let next = PetLook.current
-            guard next != previewLook else { return }
             petSwitch?.cancel()
-            petFarewell = Date()
+            guard next != previewLook else {
+                petFarewell = nil
+                return
+            }
+            let departure = petFarewell ?? Date()
+            petFarewell = departure
             petSwitch = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(650))
+                try? await Task.sleep(for: .seconds(max(0, 0.65 + departure.timeIntervalSinceNow)))
                 guard !Task.isCancelled else { return }
                 previewLook = next
                 petFarewell = nil
-                petReaction = Date()
+                petReaction = .init(.welcome)
             }
         }
         .sheet(isPresented: $showMemories) { MemoriesSheet() }
@@ -934,43 +959,36 @@ struct SettingsView: View {
                         }
                         .fixedSize()
                     }
-                    LabeledContent("Pet design") {
-                        Button {
-                            pickingPet.toggle()
-                        } label: {
-                            Label(petLibrary.first { $0.id == petLook }?.name ?? "Sprout (default)", systemImage: "chevron.up.chevron.down")
-                        }
-                        .popover(isPresented: $pickingPet, arrowEdge: .bottom) {
-                            ScrollView {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    petDesignOption("", name: "Sprout (default)")
-                                    ForEach(petLibrary, id: \.id) { petDesignOption($0.id, name: $0.name) }
-                                }
-                                .padding(8)
-                            }
-                            .frame(width: 215, height: min(250, CGFloat(petLibrary.count + 1) * 29 + 16))
-                        }
-                        if !petLook.isEmpty {
-                            Button("Remove") {
-                                PetLook.remove(petLook)
-                                petLook = ""
-                                petLibrary = PetLook.library()
-                            }
+                    Picker("Pet design", selection: $petLook) {
+                        Text("Sprout (default)").tag("")
+                        ForEach(petLibrary, id: \.id) { Text($0.name).tag($0.id) }
+                    }
+                    if !petLook.isEmpty {
+                        Button("Remove Selected Pet") {
+                            PetLook.remove(petLook)
+                            petLook = ""
+                            petLibrary = PetLook.library()
                         }
                     }
-                    .onChange(of: petLook) { PetLook.selected = petLook }
                 }
+                .onChange(of: petLook) { PetLook.selected = petLook }
                 Section("Behavior") {
                     Picker("Activity frequency", selection: $petPace) {
                         ForEach(PetPace.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
-                    .onChange(of: petPace) { PetPace.current = petPace; petReaction = Date() }
+                    .onChange(of: petPace) { old, new in
+                        PetPace.current = new
+                        petReaction = .init(new.factor > old.factor ? .perk : .settle)
+                    }
                     Picker("Liveliness", selection: $petEnergy) {
                         ForEach(PetEnergy.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
-                    .onChange(of: petEnergy) { PetEnergy.current = petEnergy; petReaction = Date() }
+                    .onChange(of: petEnergy) { old, new in
+                        PetEnergy.current = new
+                        petReaction = .init(new.factor > old.factor ? .perk : .settle)
+                    }
                 }
-                PetPreview(look: previewLook, reaction: petReaction, energy: petEnergy.factor,
+                PetPreview(look: previewLook, reaction: petReaction, energy: petEnergy.factor, pace: petPace.factor,
                            active: petEditor == nil && !creatingPet, farewell: petFarewell)
                     .frame(height: 106)
                     .frame(maxWidth: .infinity)
@@ -985,23 +1003,6 @@ struct SettingsView: View {
         }
     }
 
-    private func petDesignOption(_ id: String, name: String) -> some View {
-        Button {
-            petLook = id
-            pickingPet = false
-        } label: {
-            HStack {
-                Text(name)
-                Spacer()
-                if petLook == id { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
-            }
-            .padding(.horizontal, 6)
-            .frame(height: 25)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
     private var advanced: some View {
         Form {
             Section("Command-line tools") {
@@ -1012,9 +1013,8 @@ struct SettingsView: View {
                 if model.connected?.contains(.codex) ?? true {
                     toolRow("Codex", path: $codexPath, found: CodexRunner.shared.binary) { Settings.codexPath = $0 }
                 }
-                // One line: the check's result shows on its own button.
                 HStack {
-                    Button("Set Up…", action: onSetup)
+                    Button("Set Up…", action: onSetup).fixedSize()
                     Button(refreshingModels ? "Checking…" : "Refresh Models") {
                         refreshingModels = true
                         modelRefreshStatus = nil
@@ -1024,9 +1024,8 @@ struct SettingsView: View {
                                 : "Refreshed " + providers.map(\.name).joined(separator: " and ") + " models."
                         }
                     }
+                    .fixedSize()
                     .disabled(refreshingModels)
-                    if refreshingModels { ProgressView().controlSize(.small) }
-                    if let modelRefreshStatus { Text(modelRefreshStatus).font(.caption).foregroundStyle(.secondary) }
                     Spacer()
                     Button("Check for Updates") {
                         checkingTools = true
@@ -1034,7 +1033,16 @@ struct SettingsView: View {
                         ToolUpdates.update(force: true, progress: { toolsStatus = [$0] },
                                            report: { toolsStatus = $0; checkingTools = false })
                     }
+                    .fixedSize()
                     .disabled(checkingTools)
+                }
+                if refreshingModels || modelRefreshStatus != nil {
+                    HStack(spacing: 6) {
+                        Spacer()
+                        if refreshingModels { ProgressView().controlSize(.mini) }
+                        Text(modelRefreshStatus ?? "Checking models…")
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
                 }
                 // What the check is doing, then what it did (stays until Settings closes).
                 if !toolsStatus.isEmpty {

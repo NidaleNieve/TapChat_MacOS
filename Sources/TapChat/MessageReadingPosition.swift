@@ -3,6 +3,7 @@ import SwiftUI
 
 // The lazy stack measures only nearby messages. Keep their real viewport
 // positions so an answer taller than the viewport still counts as visible.
+@MainActor
 final class MessageReadingPosition {
     enum Anchor {
         case bottom(UUID)
@@ -12,24 +13,40 @@ final class MessageReadingPosition {
     struct Row: Equatable {
         let frame: CGRect
         let viewportWidth: CGFloat
+        let documentY: CGFloat
     }
 
-    var rows: [UUID: Row] = [:]
+    private var rows: [UUID: Row] = [:]
+    private var measuredWidth: CGFloat?
     var questionRefreshPending = false
     weak var scrollView: NSScrollView?
     private(set) var anchor: Anchor?
     private var capturedAt = Date.distantPast
-    private var restore: Task<Void, Never>?
+    private var restore: Timer?
+    private var restoreTick: (() -> Void)?
+    private var expires: CFTimeInterval = 0
+    private var lastFallback: CFTimeInterval = 0
+    private var lastFallbackWidth: CGFloat?
 
-    @MainActor func firstVisible(in viewport: CGFloat) -> (id: UUID, frame: CGRect)? {
+    func record(_ row: Row, for id: UUID) {
+        if measuredWidth.map({ abs($0 - row.viewportWidth) > 0.5 }) ?? true {
+            rows.removeAll(keepingCapacity: true)
+            measuredWidth = row.viewportWidth
+        }
+        rows[id] = row
+    }
+
+    func forget(_ id: UUID) { rows[id] = nil }
+
+    func firstVisible(in viewport: CGFloat) -> (id: UUID, frame: CGRect)? {
         rows.keys.lazy.compactMap { id in
             self.frame(for: id).map { (id, $0) }
         }
-        .filter { $0.1.maxY > 0 && $0.1.minY < viewport }
+        .filter { $0.1.maxY > 0.5 && $0.1.minY < viewport }
         .min { $0.1.minY < $1.1.minY }
     }
 
-    @MainActor private func frame(for id: UUID) -> CGRect? {
+    private func frame(for id: UUID) -> CGRect? {
         guard let row = rows[id] else { return nil }
         // Lazy offscreen rows can still have frames from the previous width.
         // Those coordinates belong to the old layout, even if they say the
@@ -39,7 +56,7 @@ final class MessageReadingPosition {
         return row.frame
     }
 
-    @MainActor func capture(viewport: CGFloat, fromBottom: CGFloat, lastID: UUID?, room: CGFloat) {
+    func capture(viewport: CGFloat, fromBottom: CGFloat, lastID: UUID?, room: CGFloat) {
         cancelRestore()
         capturedAt = Date()
         if let lastID, (endGap(lastID: lastID, room: room, viewport: viewport) ?? fromBottom) <= 2 {
@@ -52,62 +69,84 @@ final class MessageReadingPosition {
         }
     }
 
-    @MainActor func endGap(lastID: UUID, room: CGFloat, viewport: CGFloat) -> CGFloat? {
+    func endGap(lastID: UUID, room: CGFloat, viewport: CGFloat) -> CGFloat? {
         frame(for: lastID).map { $0.maxY + room - viewport }
     }
 
-    func scheduleRestore(using proxy: ScrollViewProxy, wheel: WheelClock, room: @escaping () -> CGFloat, finishing: Bool = false) {
-        guard let anchor else { return }
-        if !finishing, restore != nil { return }
-        restore?.cancel()
-        restore = Task { @MainActor in
-            defer { if !Task.isCancelled { restore = nil } }
-            // Wait for the new width to lay out. On release, allow a few
-            // additional passes for LazyVStack's estimated heights to settle.
-            for attempt in 0..<(finishing ? 10 : 2) {
-                try? await Task.sleep(for: .milliseconds(finishing ? (attempt == 0 ? 24 : 55) : (attempt == 0 ? 8 : 16)))
-                guard !Task.isCancelled else { return }
-                guard wheel.last < capturedAt else { cancelRestore(); return }
-                switch anchor {
-                case let .bottom(id):
-                    // Pin to the measured tail. The document's estimated
-                    // height can shift substantially during lazy reflow.
-                    if let scrollView, let frame = frame(for: id),
-                       frame.minY < scrollView.contentView.bounds.height, frame.maxY > 0 {
-                        let clip = scrollView.contentView
-                        let delta = frame.maxY + room() - clip.bounds.height
-                        scroll(to: clip.bounds.minY + delta, in: scrollView)
-                    } else {
-                        proxy.scrollTo(id, anchor: .bottom)
-                    }
-                case let .message(id, fraction, inset):
-                    // When SwiftUI reanchors to a different row during reflow,
-                    // refresh the intended row's identity before using its frame.
-                    if finishing, attempt == 0,
-                       firstVisible(in: scrollView?.contentView.bounds.height ?? 0)?.id != id {
-                        proxy.scrollTo(id, anchor: .top)
-                        continue
-                    }
-                    if let frame = frame(for: id), frame.maxY > 0,
-                       let scrollView, frame.minY < scrollView.contentView.bounds.height {
-                        let delta = frame.minY + fraction * frame.height - inset
-                        if abs(delta) > 1 {
-                            scroll(to: scrollView.contentView.bounds.minY + delta, in: scrollView)
-                        } else if firstVisible(in: scrollView.contentView.bounds.height)?.id != id {
-                            proxy.scrollTo(id, anchor: .top)
-                        }
-                    } else {
-                        // AppKit recycled the row during reflow. Realize it
-                        // first, then correct its position on the next pass.
-                        proxy.scrollTo(id, anchor: .top)
-                    }
+    func scheduleRestore(using proxy: ScrollViewProxy, wheel: WheelClock,
+                         room: @escaping () -> CGFloat, finishing: Bool = false) {
+        guard anchor != nil else { return }
+        expires = CACurrentMediaTime() + (finishing ? 0.52 : 4)
+        guard restore == nil else { return }
+
+        // Frame updates can arrive after the drag callback, especially when
+        // TextKit rewraps a tall row. Follow the measured anchor every display
+        // interval through AppKit's tracking loop instead of racing layout
+        // with a pair of fixed-delay corrections per mouse event.
+        restoreTick = { [weak self] in
+            guard let self else { return }
+            let now = CACurrentMediaTime()
+            guard now < self.expires, wheel.last < self.capturedAt else { self.cancelRestore(); return }
+            self.restoreAnchor(at: now, using: proxy, room: room())
+        }
+        let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { timer.invalidate(); return }
+                self.restoreTick?()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .eventTracking)
+        restore = timer
+    }
+
+    private func restoreAnchor(at now: CFTimeInterval, using proxy: ScrollViewProxy, room: CGFloat) {
+        guard let anchor, let scrollView else { return }
+        let clip = scrollView.contentView
+        let viewport = clip.bounds.height
+        let width = clip.bounds.width
+        switch anchor {
+        case let .bottom(last):
+            if let row = rows[last], abs(row.viewportWidth - width) <= 1, row.frame.maxY > 0 {
+                scroll(to: row.documentY + row.frame.height + room - viewport, in: scrollView)
+            } else if canRequestLayout(at: now, width: width) {
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+        case let .message(id, fraction, inset):
+            let row = rows[id]
+            // When the reading position is between messages, let SwiftUI
+            // locate the row by identity at each new width before using its
+            // coordinates. An estimated lazy-stack offset can align the wrong
+            // row to the right inset as neighboring replies reflow.
+            let needsIdentity = fraction == 0 && width != lastFallbackWidth
+            if !needsIdentity, let row, abs(row.viewportWidth - width) <= 1 {
+                let destination = row.documentY + fraction * row.frame.height - inset
+                if abs(destination - clip.bounds.minY) >= 1 || firstVisible(in: viewport)?.id == id {
+                    scroll(to: destination, in: scrollView)
+                    return
                 }
             }
-            if finishing { self.anchor = nil }
+            if canRequestLayout(at: now, width: width) {
+                let height = row?.frame.height ?? 0
+                let available = viewport - height
+                let y = abs(available) > 1 ? (inset - fraction * height) / available : 0
+                proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: y))
+            }
         }
     }
 
-    @MainActor private func scroll(to y: CGFloat, in scrollView: NSScrollView) {
+    // A width change can recycle the anchor before it reports geometry.
+    // Wait for one layout at this width and avoid repeating the request
+    // while the lazy stack realizes the row in its new layout.
+    private func canRequestLayout(at now: CFTimeInterval, width: CGFloat) -> Bool {
+        guard rows.values.contains(where: { abs($0.viewportWidth - width) <= 1 }),
+              width != lastFallbackWidth || now - lastFallback > 0.08 else { return false }
+        lastFallback = now
+        lastFallbackWidth = width
+        return true
+    }
+
+    private func scroll(to y: CGFloat, in scrollView: NSScrollView) {
         let clip = scrollView.contentView
         var bounds = clip.bounds
         bounds.origin.y = y
@@ -118,9 +157,12 @@ final class MessageReadingPosition {
     }
 
     func cancelRestore() {
-        restore?.cancel()
+        restore?.invalidate()
         restore = nil
         anchor = nil
+        restoreTick = nil
+        lastFallbackWidth = nil
+        lastFallback = 0
     }
 }
 

@@ -423,7 +423,7 @@ struct Header: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            IconButton(symbol: "xmark", help: "Close (Esc)") { model.onHide?() }
+            IconButton(symbol: "xmark", help: "Close Chat") { (model.onCloseButton ?? model.onHide)?() }
             if model.showingHistory {
                 // History is reached by going back from the chat: returning is forward.
                 IconButton(symbol: "chevron.right", help: "Forward to Chat") { model.toggleHistory() }
@@ -535,22 +535,21 @@ struct HighlightsList: View {
     }
 }
 
-// "+": a small menu with Choose Files… and Import from iPhone (Continuity
-// Camera: take a photo, scan a document or sketch on the iPhone, and it's
-// attached; the composer's text view receives it, see ComposerNSTextView).
+// The attachment menu also offers a screenshot and Continuity Camera.
 struct AddButton: View {
     let model: ChatModel
     let editing: UUID?
     @State private var anchor = ImportAnchor.Box()
 
     var body: some View {
-        IconButton(symbol: "plus", help: "Add Files or Import from iPhone", size: 14) { show() }
+        IconButton(symbol: "plus", help: "Add Attachments", size: 14) { show() }
             .background(ImportAnchor(box: anchor) { [model, editing] pb in model.importFromDevice(pb, toEdit: editing) })
     }
 
     private func show() {
         let menu = NSMenu()
         menu.addItem(ClosureMenuItem(title: "Choose Files…") { model.chooseFiles(toEdit: editing) })
+        menu.addItem(screenshotItem())
         // macOS fills this in with the nearby iPhones and what each can do
         // (take a photo, scan documents, add a sketch).
         menu.addItem(ImportAnchor.deviceItem())
@@ -559,6 +558,31 @@ struct AddButton: View {
         // Typing goes back to the composer afterwards.
         DispatchQueue.main.async { model.focusToken += 1 }
     }
+
+    private func screenshotItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Take Screenshot", action: nil, keyEquivalent: "")
+        let choices = NSMenu()
+        func add(_ title: String, mode: ScreenshotCapture.Mode) {
+            choices.addItem(ClosureMenuItem(title: title) {
+                Task { @MainActor in model.takeScreenshot(mode, toEdit: editing) }
+            })
+        }
+        let screens = NSScreen.screens
+        for (index, screen) in screens.enumerated() {
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { continue }
+            let bounds = CGDisplayBounds(number.uint32Value)
+            guard !bounds.isEmpty, !bounds.isInfinite else { continue }
+            let duplicateName = screens.filter { $0.localizedName == screen.localizedName }.count > 1
+            let name = duplicateName ? "\(screen.localizedName) (\(index + 1))" : screen.localizedName
+            add(screens.count == 1 ? "Entire Screen" : name, mode: .display(bounds))
+        }
+        if !choices.items.isEmpty { choices.addItem(.separator()) }
+        add("Window…", mode: .window)
+        add("Selected Area…", mode: .area)
+        item.submenu = choices
+        return item
+    }
+
 }
 
 // An invisible view behind "+" that owns its menu and takes what comes back
@@ -1650,7 +1674,9 @@ final class WheelClock {
 
 struct MessagesView: View {
     private static let rowSpacing: CGFloat = 18
+    private static let documentSpace = "message document"
     @Bindable var model: ChatModel
+    @State private var expandedQuestions: Set<UUID> = []
     // Following the answer only while scrolled to the bottom.
     @State private var atBottom = true
     @State private var lastOffset: CGFloat = 0
@@ -1701,19 +1727,24 @@ struct MessagesView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Self.rowSpacing) {
                     ForEach(model.chat.messages) { m in
-                        MessageRow(model: model, message: m).id(m.id)
+                        MessageRow(model: model, message: m,
+                                   questionExpanded: expandedQuestions.contains(m.id),
+                                   onToggleQuestion: {
+                                       if !expandedQuestions.insert(m.id).inserted { expandedQuestions.remove(m.id) }
+                                   }).id(m.id)
                             .onGeometryChange(for: MessageReadingPosition.Row.self) { geometry in
                                 MessageReadingPosition.Row(
                                     frame: geometry.frame(in: .scrollView(axis: .vertical)),
-                                    viewportWidth: geometry.bounds(of: .scrollView(axis: .vertical))?.width ?? 0
+                                    viewportWidth: geometry.bounds(of: .scrollView(axis: .vertical))?.width ?? 0,
+                                    documentY: geometry.frame(in: .named(Self.documentSpace)).minY
                                 )
                             } action: { row in
-                                reading.rows[m.id] = row
+                                reading.record(row, for: m.id)
                                 if heights[m.id] != row.frame.height { heights[m.id] = row.frame.height }
                                 refreshQuestion()
                             }
                             .onDisappear {
-                                reading.rows[m.id] = nil
+                                reading.forget(m.id)
                                 refreshQuestion()
                             }
                             .transition(.opacity)
@@ -1723,7 +1754,7 @@ struct MessagesView: View {
                 .background(MessageScrollViewProbe(position: reading).frame(width: 0, height: 0))
                 .padding(.horizontal, 20)
                 .padding(.top, 14)
-
+                .coordinateSpace(name: Self.documentSpace)
             }
             .scrollIndicators(.never)
             .mask(EdgeFade(size: 14))
@@ -1741,16 +1772,14 @@ struct MessagesView: View {
                 guard let j = model.findJump else { return }
                 atBottom = false
                 followPausedUntil = Date().addingTimeInterval(0.6)
-                withAnimation(.smooth(duration: 0.3)) { proxy.scrollTo(j.id, anchor: UnitPoint(x: 0.5, y: j.at)) }
+                revealQuestion(j.id, anchor: UnitPoint(x: 0.5, y: j.at), using: proxy)
             }
             // One dot per question on the right: hover to read it, click to go there.
             .overlay(alignment: .trailing) {
                 let questions = model.chat.messages.filter { $0.role == .user }
                 if model.questionRail, scrollable, questions.count >= 3 {
                     QuestionRail(questions: questions, current: currentQuestion, summaries: model.questionSummaries) { id in
-                        atBottom = false
-                        followPausedUntil = Date().addingTimeInterval(0.6)
-                        withAnimation(.smooth(duration: 0.4)) { proxy.scrollTo(id, anchor: belowTop(id)) }
+                        jumpToQuestion(id, using: proxy)
                     }
                     .padding(.trailing, 3)
                     .transition(.opacity)
@@ -1789,6 +1818,7 @@ struct MessagesView: View {
             .overlay(alignment: .bottom) {
                 if showJump {
                     Button {
+                        reading.cancelRestore()
                         atBottom = true
                         followPausedUntil = Date().addingTimeInterval(0.35)
                         withAnimation(.smooth(duration: 0.35)) { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -1815,6 +1845,7 @@ struct MessagesView: View {
                     switch phase {
                     case .began:
                         reading.capture(viewport: viewport, fromBottom: fromBottom, lastID: model.chat.messages.last?.id, room: room + Self.rowSpacing)
+                        reading.scheduleRestore(using: proxy, wheel: wheel, room: { room + Self.rowSpacing })
                     case .changed:
                         reading.scheduleRestore(using: proxy, wheel: wheel, room: { room + Self.rowSpacing })
                     case .ended:
@@ -1834,7 +1865,7 @@ struct MessagesView: View {
                 guard let f = model.flash, let m = model.chat.messages.first(where: { $0.id == f.id }) else { return }
                 atBottom = false
                 followPausedUntil = Date().addingTimeInterval(0.6)
-                withAnimation(.smooth(duration: 0.4)) { proxy.scrollTo(f.id, anchor: UnitPoint(x: 0.5, y: quoteFraction(f.quote, in: m.text))) }
+                revealQuestion(f.id, anchor: UnitPoint(x: 0.5, y: quoteFraction(f.quote, in: m.text)), using: proxy)
             }
             .onChange(of: model.chat.messages.count) {
                 // Another version of an edited question: stays exactly where it is.
@@ -1857,6 +1888,7 @@ struct MessagesView: View {
                 }
             }
             .onChange(of: model.chat.id) {
+                expandedQuestions.removeAll()
                 reading.cancelRestore()
                 atBottom = true
                 proxy.scrollTo("bottom", anchor: .bottom)
@@ -1870,6 +1902,43 @@ struct MessagesView: View {
                     withAnimation(.smooth(duration: 0.3)) { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
             }
+        }
+    }
+
+    private func jumpToQuestion(_ id: UUID, using proxy: ScrollViewProxy) {
+        reading.cancelRestore()
+        atBottom = false
+        followPausedUntil = Date().addingTimeInterval(0.6)
+        let messages = model.chat.messages
+        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
+        guard QuestionExcerpt.isLong(messages[index].text) else {
+            withAnimation(.smooth(duration: 0.4)) { proxy.scrollTo(id, anchor: belowTop(id)) }
+            return
+        }
+
+        // The reply has its own lazy-stack identity and is reachable even
+        // before the long question has ever been laid out at this width.
+        let reply = messages.dropFirst(index + 1).first
+        if let reply, reply.role == .assistant {
+            withAnimation(.smooth(duration: 0.32)) { proxy.scrollTo(reply.id, anchor: .top) }
+        } else {
+            // While the answer hasn't appeared yet, reach the question's end.
+            withAnimation(.smooth(duration: 0.32)) { proxy.scrollTo(id, anchor: .bottom) }
+        }
+    }
+
+    private func revealQuestion(_ id: UUID, anchor: UnitPoint, using proxy: ScrollViewProxy) {
+        reading.cancelRestore()
+        let chatID = model.chat.id
+        if let message = model.chat.messages.first(where: { $0.id == id }), message.role == .user,
+           QuestionExcerpt.isLong(message.text), expandedQuestions.insert(id).inserted {
+            // Scroll after the expanded bubble has been laid out.
+            DispatchQueue.main.async {
+                guard model.chat.id == chatID else { return }
+                withAnimation(.smooth(duration: 0.3)) { proxy.scrollTo(id, anchor: anchor) }
+            }
+        } else {
+            withAnimation(.smooth(duration: 0.3)) { proxy.scrollTo(id, anchor: anchor) }
         }
     }
 
@@ -2294,9 +2363,29 @@ struct QuestionRail: View {
     }
 }
 
+enum QuestionExcerpt {
+    static func isLong(_ text: String) -> Bool { end(of: text) != text.endIndex }
+
+    static func end(of text: String) -> String.Index {
+        var index = text.startIndex
+        var breaks = 0
+        for _ in 0..<720 {
+            guard index < text.endIndex else { break }
+            if text[index].isNewline {
+                breaks += 1
+                if breaks == 10 { break }
+            }
+            text.formIndex(after: &index)
+        }
+        return index
+    }
+}
+
 struct MessageRow: View {
     @Bindable var model: ChatModel
     let message: Message
+    var questionExpanded = false
+    var onToggleQuestion: () -> Void = {}
     @State private var hovering = false
 
     var body: some View {
@@ -2323,13 +2412,41 @@ struct MessageRow: View {
                 if !message.text.isEmpty {
                     // Set apart from the window: a stronger gray, or the color chosen (Settings → Appearance).
                     let bubble = UserBubbleStyle.current
-                    Text(highlighted(AttributedString(message.text), model.highlights(message)))
+                    let excerptEnd = QuestionExcerpt.end(of: message.text)
+                    let shortened = excerptEnd != message.text.endIndex
+                    let collapsed = shortened && !questionExpanded
+                    let text = collapsed ? String(message.text[..<excerptEnd]) : message.text
+                    let bubbleText = Text(highlighted(AttributedString(text), model.highlights(message)))
                         .font(.system(size: 14))
                         .foregroundStyle(bubble.text ?? .primary)
                         .textSelection(.enabled)
-                        .padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(RoundedRectangle(cornerRadius: 18).fill(bubble.fill))
-                        .frame(maxWidth: 520, alignment: .trailing)
+                    VStack(alignment: .leading, spacing: 6) {
+                        if collapsed {
+                            bubbleText.mask(EdgeFade(size: 19, top: 0))
+                        } else {
+                            bubbleText
+                        }
+                        if shortened {
+                            let actionColor = bubble.text ?? Color.primary
+                            Button(action: onToggleQuestion) {
+                                HStack(spacing: 5) {
+                                    Text(questionExpanded ? "Show Less" : "Show More")
+                                    Image(systemName: questionExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .accessibilityHidden(true)
+                                }
+                                .font(.system(size: 12, weight: .semibold))
+                                .fixedSize()
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .background(actionColor.opacity(0.09), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(actionColor)
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(RoundedRectangle(cornerRadius: 18).fill(bubble.fill))
+                    .frame(maxWidth: 520, alignment: .trailing)
                 }
                 HStack(spacing: 2) {
                     // Built only while the pointer is over the message; the row keeps their space.

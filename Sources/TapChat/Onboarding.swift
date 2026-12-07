@@ -215,12 +215,9 @@ struct OnboardingView: View {
             Divider()
 
             VStack(spacing: 8) {
-                choice("Menu bar icon", "menubar.rectangle", $state.menuBar)
+                choice("Menu bar icon", "menubar.rectangle", $state.menuBar,
+                       detail: state.menuBar ? nil : Text("Hold Option (\(Image(systemName: "option"))) in the model menu to open Settings."))
                     .onChange(of: state.menuBar) { menuBar(state.menuBar) }
-                if !state.menuBar {
-                    Text("Hold Option in the model menu to open Settings.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
                 choice("Haptic feedback", "hand.tap", $state.haptics)
                     .onChange(of: state.haptics) { Settings.haptics = state.haptics }
             }
@@ -300,12 +297,19 @@ extension OnboardingView {
     }
 }
 
-private func choice(_ title: String, _ symbol: String, _ on: Binding<Bool>) -> some View {
-    HStack(spacing: 10) {
-        Image(systemName: symbol).frame(width: 18).foregroundStyle(.secondary)
-        Text(title)
-        Spacer()
-        Toggle(title, isOn: on).labelsHidden().toggleStyle(.switch).controlSize(.small)
+private func choice(_ title: String, _ symbol: String, _ on: Binding<Bool>, detail: Text? = nil) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 10) {
+            Image(systemName: symbol).frame(width: 18).foregroundStyle(.secondary)
+            Text(title)
+            Spacer(minLength: 8)
+            Toggle(title, isOn: on).labelsHidden().toggleStyle(.switch).controlSize(.small)
+        }
+        if let detail {
+            detail.font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 28)
+        }
     }
     .font(.system(size: 13))
 }

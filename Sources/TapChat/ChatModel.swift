@@ -152,6 +152,7 @@ final class ChatModel {
     @ObservationIgnored var onWidthResize: ((ResizePhase) -> Void)?
     @ObservationIgnored var onLayoutChange: (() -> Void)?
     @ObservationIgnored var onHide: (() -> Void)?
+    @ObservationIgnored var onCloseButton: (() -> Void)?
     @ObservationIgnored var openSettings: (() -> Void)?
     // Setup (sign in, install a tool): from an answer that failed for want of it.
     @ObservationIgnored var openSetup: (() -> Void)?
@@ -674,6 +675,37 @@ final class ChatModel {
     }
 
     // MARK: Attachments
+
+    @MainActor func takeScreenshot(_ mode: ScreenshotCapture.Mode, toEdit: UUID?) {
+        let chatID = chat.id
+        ScreenshotCapture.shared.take(mode) { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case let .image(image):
+                self.attachScreenshot(image, to: chatID, editing: toEdit)
+            case .failed:
+                self.flash("Couldn’t take the screenshot. Try again.", warning: true)
+            case .permissionRequired:
+                ScreenshotPermissionGuide.show()
+            case .cancelled:
+                break
+            }
+        }
+    }
+
+    @MainActor func attachScreenshot(_ image: CGImage, to chatID: UUID, editing editID: UUID?) {
+        guard chat.id == chatID, editID.map({ edits[$0] != nil }) ?? true else {
+            flash("The original chat or edit is no longer open.", warning: true)
+            return
+        }
+        let attachmentImage = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+        guard let attachment = Attachments.importImage(attachmentImage, name: "Screenshot", into: Paths.folder(for: chat)) else {
+            flash("Couldn’t attach the screenshot. Try again.", warning: true)
+            return
+        }
+        attach([attachment], toEdit: editID)
+        focusToken += 1
+    }
 
     // `toEdit`: the message whose edit box gets them; nil: the composer.
     func attach(urls: [URL], toEdit: UUID? = nil) {

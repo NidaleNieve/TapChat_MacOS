@@ -110,14 +110,14 @@ private struct PetSpring {
     }
 }
 
-private func ease(_ v: inout CGFloat, _ target: CGFloat, _ rate: CGFloat, _ dt: CGFloat) {
+func ease(_ v: inout CGFloat, _ target: CGFloat, _ rate: CGFloat, _ dt: CGFloat) {
     v += (target - v) * (1 - exp(-rate * dt))
 }
 
 func bell(_ p: Double) -> CGFloat { p <= 0 || p >= 1 ? 0 : CGFloat(sin(p * .pi)) }
 
 // Where every part wants to be this frame, before easing.
-private struct PetTargets {
+struct PetTargets {
     var lookX: CGFloat = 0, lookY: CGFloat = 0, lid: CGFloat = 1, wide: CGFloat = 0
     var joy: CGFloat = 0, dizzy: CGFloat = 0, awe: CGFloat = 0
     var smile: CGFloat = 0.4, mouth: CGFloat = 0, tongue: CGFloat = 0, blush: CGFloat = 0.35
@@ -126,6 +126,42 @@ private struct PetTargets {
     var sprout: CGFloat = 0, shades: CGFloat = 0, facing: CGFloat = 0
     var footL: CGFloat = 0, footR: CGFloat = 0, float: CGFloat = 0
     var propeller = false
+}
+
+// Pose targets used by both the desktop pet and its settings preview.
+extension PetTargets {
+    mutating func applyGesture(_ kind: PetController.ActKind, progress p: Double, time t: Double, side s: CGFloat) {
+        let e = bell(p)
+        switch kind {
+        case .wiggle:
+            lean += CGFloat(sin(p * .pi * 7)) * 11 * (1 - CGFloat(p))
+            smile = max(smile, 0.7); joy = max(joy, e)
+        case .lookAround:
+            lookX = CGFloat(sin(p * .pi * 2)) * 1.1 * s; lookY = 0.2 * e
+            lean += CGFloat(sin(p * .pi * 2)) * 4 * s
+        case .stretch:
+            armL = max(armL, 165 * e); armR = max(armR, 165 * e)
+            squash -= 0.2 * e; lid = min(lid, 1 - 0.75 * e); mouth = max(mouth, 0.7 * e); smile = 0.2
+        case .dance:
+            lean += CGFloat(sin(p * .pi * 8)) * 13 * e
+            armL = max(armL, 80 + CGFloat(sin(p * .pi * 8)) * 60); armR = max(armR, 80 - CGFloat(sin(p * .pi * 8)) * 60)
+            joy = max(joy, e); smile = 0.9; mouth = max(mouth, 0.3)
+        case .wave:
+            armR = max(armR, 150 + CGFloat(sin(t * 14)) * 25 * e); smile = max(smile, 0.8); joy = max(joy, 0.4 * e)
+        case .giggle:
+            joy = 1; smile = 1; mouth = max(mouth, 0.4); blush = max(blush, 0.8)
+            lean += CGFloat(sin(t * 30)) * 5 * e; squash += CGFloat(abs(sin(t * 20))) * 0.06 * e
+        case .cheer:
+            armL = max(armL, 120 + CGFloat(sin(t * 12)) * 40); armR = max(armR, 120 - CGFloat(sin(t * 12)) * 40)
+            joy = 1; smile = 1; mouth = max(mouth, 0.6)
+        case .nuzzle:
+            // Rubs its cheek against your hand, back and forth.
+            lean += s * (7 + CGFloat(sin(t * 9)) * 6) * e; joy = 0; lid = min(lid, 0.25)
+            smile = 0.85; blush = 1; lookX = s * 0.6
+            if s > 0 { armR = max(armR, 60 * e) } else { armL = max(armL, 60 * e) }
+        default: break
+        }
+    }
 }
 
 final class PetController: NSObject {
@@ -2168,21 +2204,16 @@ final class PetController: NSObject {
         func arm(_ v: CGFloat) { if s > 0 { T.armR = max(T.armR, v) } else { T.armL = max(T.armL, v) } }
         switch a.kind {
         case .wiggle:
-            T.lean += CGFloat(sin(p * .pi * 7)) * 11 * (1 - CGFloat(p))
-            T.smile = max(T.smile, 0.7); T.joy = max(T.joy, e)
+            T.applyGesture(a.kind, progress: p, time: t, side: s)
         case .lookAround:
-            T.lookX = CGFloat(sin(p * .pi * 2)) * 1.1 * s; T.lookY = 0.2 * e
-            T.lean += CGFloat(sin(p * .pi * 2)) * 4 * s
+            T.applyGesture(a.kind, progress: p, time: t, side: s)
         case .hum:
             T.smile = max(T.smile, 0.6); T.mouth = max(T.mouth, 0.12 + 0.15 * CGFloat(abs(sin(t * 6)))); T.lid = min(T.lid, 1 - 0.55 * e)
             T.lean += CGFloat(sin(t * 4)) * 5 * e
         case .stretch:
-            T.armL = max(T.armL, 165 * e); T.armR = max(T.armR, 165 * e)
-            T.squash -= 0.2 * e; T.lid = min(T.lid, 1 - 0.75 * e); T.mouth = max(T.mouth, 0.7 * e); T.smile = 0.2
+            T.applyGesture(a.kind, progress: p, time: t, side: s)
         case .dance:
-            T.lean += CGFloat(sin(p * .pi * 8)) * 13 * e
-            T.armL = max(T.armL, 80 + CGFloat(sin(p * .pi * 8)) * 60); T.armR = max(T.armR, 80 - CGFloat(sin(p * .pi * 8)) * 60)
-            T.joy = max(T.joy, e); T.smile = 0.9; T.mouth = max(T.mouth, 0.3)
+            T.applyGesture(a.kind, progress: p, time: t, side: s)
         case .sneeze:
             if p < 0.62 {
                 let b = CGFloat(p / 0.62)
@@ -2256,10 +2287,9 @@ final class PetController: NSObject {
             if fire(1, p > 0.16) { squash.v += 8; emit(.dust, count: 3, spread: 30, life: 0.5, x: s * 30, y: -Self.bodyH, vy: 4, delay: 0) }
             if fire(2, p > 0.8), chance(0.6) { say(line("tripok", ["I'm ok!", "nobody saw that", "all good 👍"]), for: 1.3) }
         case .wave:
-            T.armR = max(T.armR, 150 + CGFloat(sin(t * 14)) * 25 * e); T.smile = max(T.smile, 0.8); T.joy = max(T.joy, 0.4 * e)
+            T.applyGesture(a.kind, progress: p, time: t, side: s)
         case .giggle:
-            T.joy = 1; T.smile = 1; T.mouth = max(T.mouth, 0.4); T.blush = max(T.blush, 0.8)
-            T.lean += CGFloat(sin(t * 30)) * 5 * e; T.squash += CGFloat(abs(sin(t * 20))) * 0.06 * e
+            T.applyGesture(a.kind, progress: p, time: t, side: s)
         case .boop:
             if p < 0.45 { T.lid = 0; T.squash += 0.22 * bell(p / 0.45) } else { T.wide = max(T.wide, e) }
             T.mouth = max(T.mouth, 0.3); T.blush = max(T.blush, 0.8)
@@ -2309,8 +2339,7 @@ final class PetController: NSObject {
             T.blush = 1; T.lid = min(T.lid, 0); T.lean += s * 10 * e; T.squash += 0.1 * e; T.smile = 0.6
             T.armL = max(T.armL, 40 * e); T.armR = max(T.armR, 40 * e)
         case .cheer:
-            T.armL = max(T.armL, 120 + CGFloat(sin(t * 12)) * 40); T.armR = max(T.armR, 120 - CGFloat(sin(t * 12)) * 40)
-            T.joy = 1; T.smile = 1; T.mouth = max(T.mouth, 0.6)
+            T.applyGesture(a.kind, progress: p, time: t, side: s)
         case .lookBack:
             T.lookX = -s * 1; T.facing = 0; T.lid = min(T.lid, 0.7); T.armR = max(T.armR, 140 + CGFloat(sin(t * 12)) * 20 * e)
         case .hiccup:
@@ -2533,10 +2562,7 @@ final class PetController: NSObject {
             T.lean += s * 12 * e; T.squash -= 0.06 * e; T.float = max(T.float, 3 * e)
             T.joy = 0; T.lid = 0; T.smile = 0.8; T.blush = 1; T.armL = 20; T.armR = 20
         case .nuzzle:
-            // Rubs its cheek against your hand, back and forth.
-            T.lean += s * (7 + CGFloat(sin(t * 9)) * 6) * e; T.joy = 0; T.lid = min(T.lid, 0.25)
-            T.smile = 0.85; T.blush = 1; T.lookX = s * 0.6
-            arm(60 * e)
+            T.applyGesture(a.kind, progress: p, time: t, side: s)
         case .tickle:
             // Ticklish: shaking with laughter, feet kicking, arms flailing.
             T.joy = 1; T.smile = 1; T.mouth = max(T.mouth, 0.45 + 0.1 * CGFloat(sin(t * 20))); T.blush = 1
