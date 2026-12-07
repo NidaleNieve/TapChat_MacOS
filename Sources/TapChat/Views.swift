@@ -1677,6 +1677,7 @@ struct MessagesView: View {
     private static let documentSpace = "message document"
     @Bindable var model: ChatModel
     @State private var expandedQuestions: Set<UUID> = []
+    @State private var collapsingQuestion: UUID?
     // Following the answer only while scrolled to the bottom.
     @State private var atBottom = true
     @State private var lastOffset: CGFloat = 0
@@ -1694,6 +1695,34 @@ struct MessagesView: View {
     @State private var reading = MessageReadingPosition()
     @State private var currentQuestion: UUID?
     @State private var scrollable = false
+
+    private struct QuestionEnd: Hashable {
+        let id: UUID
+    }
+
+    private enum TranscriptItem: Identifiable {
+        case message(Message, hasEnd: Bool)
+        case questionEnd(UUID)
+
+        var id: AnyHashable {
+            switch self {
+            case let .message(message, _): AnyHashable(message.id)
+            case let .questionEnd(id): AnyHashable(QuestionEnd(id: id))
+            }
+        }
+    }
+
+    private var transcriptItems: [TranscriptItem] {
+        let messages = model.chat.messages
+        var items: [TranscriptItem] = []
+        items.reserveCapacity(messages.count)
+        for message in messages {
+            let hasEnd = message.role == .user && QuestionExcerpt.isLong(message.text)
+            items.append(.message(message, hasEnd: hasEnd))
+            if hasEnd { items.append(.questionEnd(message.id)) }
+        }
+        return items
+    }
 
     private struct ScrollState: Equatable {
         var offset: CGFloat
@@ -1725,29 +1754,19 @@ struct MessagesView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: Self.rowSpacing) {
-                    ForEach(model.chat.messages) { m in
-                        MessageRow(model: model, message: m,
-                                   questionExpanded: expandedQuestions.contains(m.id),
-                                   onToggleQuestion: {
-                                       if !expandedQuestions.insert(m.id).inserted { expandedQuestions.remove(m.id) }
-                                   }).id(m.id)
-                            .onGeometryChange(for: MessageReadingPosition.Row.self) { geometry in
-                                MessageReadingPosition.Row(
-                                    frame: geometry.frame(in: .scrollView(axis: .vertical)),
-                                    viewportWidth: geometry.bounds(of: .scrollView(axis: .vertical))?.width ?? 0,
-                                    documentY: geometry.frame(in: .named(Self.documentSpace)).minY
-                                )
-                            } action: { row in
-                                reading.record(row, for: m.id)
-                                if heights[m.id] != row.frame.height { heights[m.id] = row.frame.height }
-                                refreshQuestion()
-                            }
-                            .onDisappear {
-                                reading.forget(m.id)
-                                refreshQuestion()
-                            }
-                            .transition(.opacity)
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(transcriptItems) { item in
+                        switch item {
+                        case let .message(message, hasEnd):
+                            messageRow(message, using: proxy)
+                                .padding(.bottom, hasEnd ? 0 : Self.rowSpacing)
+                        case let .questionEnd(id):
+                            // Use the gap after the question itself as the scroll target.
+                            Color.clear.frame(height: Self.rowSpacing)
+                                .id(QuestionEnd(id: id))
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
                     }
                     Color.clear.frame(height: room).id("bottom")
                 }
@@ -1888,6 +1907,7 @@ struct MessagesView: View {
                 }
             }
             .onChange(of: model.chat.id) {
+                collapsingQuestion = nil
                 expandedQuestions.removeAll()
                 reading.cancelRestore()
                 atBottom = true
@@ -1905,25 +1925,65 @@ struct MessagesView: View {
         }
     }
 
+    private func messageRow(_ message: Message, using proxy: ScrollViewProxy) -> some View {
+        MessageRow(model: model, message: message,
+                   questionExpanded: expandedQuestions.contains(message.id),
+                   onToggleQuestion: { toggleQuestion(message.id, using: proxy) })
+            .id(message.id)
+            .onGeometryChange(for: MessageReadingPosition.Row.self) { geometry in
+                MessageReadingPosition.Row(
+                    frame: geometry.frame(in: .scrollView(axis: .vertical)),
+                    viewportWidth: geometry.bounds(of: .scrollView(axis: .vertical))?.width ?? 0,
+                    documentY: geometry.frame(in: .named(Self.documentSpace)).minY
+                )
+            } action: { row in
+                reading.record(row, for: message.id)
+                if heights[message.id] != row.frame.height { heights[message.id] = row.frame.height }
+                refreshQuestion()
+            }
+            .onDisappear {
+                reading.forget(message.id)
+                refreshQuestion()
+            }
+            .transition(.opacity)
+    }
+
     private func jumpToQuestion(_ id: UUID, using proxy: ScrollViewProxy) {
+        collapsingQuestion = nil
         reading.cancelRestore()
         atBottom = false
         followPausedUntil = Date().addingTimeInterval(0.6)
-        let messages = model.chat.messages
-        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
-        guard QuestionExcerpt.isLong(messages[index].text) else {
-            withAnimation(.smooth(duration: 0.4)) { proxy.scrollTo(id, anchor: belowTop(id)) }
-            return
-        }
-
-        // The reply has its own lazy-stack identity and is reachable even
-        // before the long question has ever been laid out at this width.
-        let reply = messages.dropFirst(index + 1).first
-        if let reply, reply.role == .assistant {
-            withAnimation(.smooth(duration: 0.32)) { proxy.scrollTo(reply.id, anchor: .top) }
+        guard let message = model.chat.messages.first(where: { $0.id == id }) else { return }
+        if QuestionExcerpt.isLong(message.text) {
+            let height = heights[id] ?? viewport * 0.53
+            let tail = min(viewport * 0.45, max(52, height * 0.30) + 14)
+            let anchor = UnitPoint(x: 0.5, y: tail / max(1, viewport - Self.rowSpacing))
+            withAnimation(.smooth(duration: 0.32)) { proxy.scrollTo(QuestionEnd(id: id), anchor: anchor) }
         } else {
-            // While the answer hasn't appeared yet, reach the question's end.
-            withAnimation(.smooth(duration: 0.32)) { proxy.scrollTo(id, anchor: .bottom) }
+            withAnimation(.smooth(duration: 0.4)) { proxy.scrollTo(id, anchor: belowTop(id)) }
+        }
+    }
+
+    private func toggleQuestion(_ id: UUID, using proxy: ScrollViewProxy) {
+        guard collapsingQuestion != id else { return }
+        reading.cancelRestore()
+        if expandedQuestions.contains(id), reading.questionStartsAboveViewport(id) {
+            // Bring the row's start into view while it still has its old
+            // height. Shrinking a row under the viewport can leave the lazy
+            // stack positioned in space the row no longer occupies.
+            collapsingQuestion = id
+            withAnimation(.smooth(duration: 0.26), completionCriteria: .removed) {
+                proxy.scrollTo(id, anchor: .top)
+            } completion: {
+                guard collapsingQuestion == id else { return }
+                collapsingQuestion = nil
+                withAnimation(.smooth(duration: 0.28)) { _ = expandedQuestions.remove(id) }
+            }
+        } else {
+            collapsingQuestion = nil
+            withAnimation(.smooth(duration: 0.28)) {
+                if !expandedQuestions.insert(id).inserted { expandedQuestions.remove(id) }
+            }
         }
     }
 
@@ -2416,13 +2476,16 @@ struct MessageRow: View {
                     let shortened = excerptEnd != message.text.endIndex
                     let collapsed = shortened && !questionExpanded
                     let text = collapsed ? String(message.text[..<excerptEnd]) : message.text
+                    let shape = RoundedRectangle(cornerRadius: 18)
                     let bubbleText = Text(highlighted(AttributedString(text), model.highlights(message)))
                         .font(.system(size: 14))
                         .foregroundStyle(bubble.text ?? .primary)
                         .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .contentTransition(.opacity)
                     VStack(alignment: .leading, spacing: 6) {
-                        if collapsed {
-                            bubbleText.mask(EdgeFade(size: 19, top: 0))
+                        if shortened {
+                            bubbleText.mask(EdgeFade(size: collapsed ? 19 : 0, top: 0))
                         } else {
                             bubbleText
                         }
@@ -2431,6 +2494,7 @@ struct MessageRow: View {
                             Button(action: onToggleQuestion) {
                                 HStack(spacing: 5) {
                                     Text(questionExpanded ? "Show Less" : "Show More")
+                                        .contentTransition(.opacity)
                                     Image(systemName: questionExpanded ? "chevron.up" : "chevron.down")
                                         .font(.system(size: 9, weight: .bold))
                                         .accessibilityHidden(true)
@@ -2445,7 +2509,8 @@ struct MessageRow: View {
                         }
                     }
                     .padding(.horizontal, 14).padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: 18).fill(bubble.fill))
+                    .background(bubble.fill, in: shape)
+                    .clipShape(shape)
                     .frame(maxWidth: 520, alignment: .trailing)
                 }
                 HStack(spacing: 2) {

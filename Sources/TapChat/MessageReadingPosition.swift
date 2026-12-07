@@ -36,6 +36,10 @@ final class MessageReadingPosition {
         rows[id] = row
     }
 
+    func questionStartsAboveViewport(_ id: UUID) -> Bool {
+        frame(for: id).map { $0.minY < -1 } ?? false
+    }
+
     func forget(_ id: UUID) { rows[id] = nil }
 
     func firstVisible(in viewport: CGFloat) -> (id: UUID, frame: CGRect)? {
