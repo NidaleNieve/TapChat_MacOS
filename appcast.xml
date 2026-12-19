@@ -6,6 +6,17 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>TapChat</title>
         <item>
+            <title>0.7.0</title>
+            <pubDate>Sat, 19 Dec 2026 17:48:03 GMT</pubDate>
+            <sparkle:version>29</sparkle:version>
+            <sparkle:shortVersionString>0.7.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[ChatGPT sign-in through Codex, an automatically updated model picker, one-time file edit approvals, and less background work. The pet is more responsive to taps, petting, and interruptions.
+]]></description>
+            <enclosure url="https://github.com/NidaleNieve/TapChat_MacOS/releases/download/v0.7.0/TapChat-0.7.0-arm64.dmg" length="5143353" type="application/octet-stream" sparkle:edSignature="JNuR1/jGprkxuvoN3YUE14Ox8j9KZgv4WWefLUCAqfYpEbkeUFJalUWP8qJqzc4jbMvi/O/z1moRnzkePp1xBg=="/>
+        </item>
+        <item>
             <title>0.6.0</title>
             <pubDate>Mon, 07 Dec 2026 16:59:55 GMT</pubDate>
             <sparkle:version>13</sparkle:version>
@@ -85,6 +96,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: ZA5VCCD4dgH1xP6AlFy1eW7TG2oO8wRKPA+Fh320E60J7tvnY9+RdHdFUXAh3zuEfFIvhrKnBWNRXM7CT5gSBQ==
-length: 6447
+edSignature: T88b1ob97+wCJMcKUQEyvOCmCgVM2TCYpOAep07RIjM6JKTTnxaqg+G5JTAU0Gt/l+t/wZkBFW+CD6wnLJkABg==
+length: 7381
 -->
