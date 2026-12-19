@@ -17,7 +17,8 @@ struct ComposerTextView: NSViewRepresentable {
     var onUpWhenEmpty: (() -> Void)?
 
     static let inset: CGFloat = 5
-    static var lineHeight: CGFloat { ceil(NSLayoutManager().defaultLineHeight(for: composerFont)) + inset * 2 }
+    // Fixed system font and inset. Avoid creating a layout manager for each keystroke.
+    static let lineHeight = ceil(NSLayoutManager().defaultLineHeight(for: composerFont)) + inset * 2
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -63,13 +64,17 @@ struct ComposerTextView: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: ComposerScrollView, context: Context) {
+        let resized = context.coordinator.parent.maxHeight != maxHeight
         context.coordinator.parent = self
         guard let tv = context.coordinator.textView else { return }
         if tv.string != text {
+            // Undo must never bring a previous chat's text into a different draft.
+            tv.breakUndoCoalescing()
+            tv.undoManager?.removeAllActions(withTarget: tv)
             tv.string = text
             tv.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
             context.coordinator.recalc()
-        }
+        } else if resized { context.coordinator.recalc() }
         if context.coordinator.lastFocus != focusToken {
             context.coordinator.lastFocus = focusToken
             DispatchQueue.main.async { tv.window?.makeFirstResponder(tv) }
@@ -81,6 +86,7 @@ struct ComposerTextView: NSViewRepresentable {
         weak var textView: ComposerNSTextView?
         weak var scrollView: ComposerScrollView?
         var lastFocus = -1
+        private var pendingHeight: CGFloat?
 
         init(_ parent: ComposerTextView) { self.parent = parent }
 
@@ -98,23 +104,35 @@ struct ComposerTextView: NSViewRepresentable {
             let used = ceil(lm.usedRect(for: tc).height) + ComposerTextView.inset * 2
             let h = min(max(used, ComposerTextView.lineHeight), parent.maxHeight)
             let overflow = used > parent.maxHeight + 0.5
-            scroll.hasVerticalScroller = overflow
+            if scroll.hasVerticalScroller != overflow { scroll.hasVerticalScroller = overflow }
             scroll.canScroll = overflow
-            if !overflow {
+            if !overflow && scroll.contentView.bounds.origin != .zero {
                 scroll.contentView.scroll(to: .zero)
                 scroll.reflectScrolledClipView(scroll.contentView)
             }
-            if abs(parent.height - h) > 0.5 {
-                // Animated as one change: the field, the box and the window's glass together.
-                DispatchQueue.main.async { withAnimation(.smooth(duration: 0.22)) { self.parent.height = h } }
+            // Coalesce layout passes. A rapid paste followed by Undo can return
+            // to the old height before the first queued resize has fired.
+            if pendingHeight == nil && abs(parent.height - h) <= 0.5 { return }
+            let queued = pendingHeight != nil
+            pendingHeight = h
+            guard !queued else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let latest = self.pendingHeight else { return }
+                self.pendingHeight = nil
+                guard abs(self.parent.height - latest) > 0.5 else { return }
+                withAnimation(.smooth(duration: 0.22)) { self.parent.height = latest }
             }
         }
 
         func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            handleCommand(textView, selector: selector, flags: NSApp.currentEvent?.modifierFlags ?? [])
+        }
+
+        func handleCommand(_ textView: NSTextView, selector: Selector, flags: NSEvent.ModifierFlags) -> Bool {
+            // Let the input method handle Return, Escape and candidate navigation.
+            guard !textView.hasMarkedText() else { return false }
             switch selector {
             case #selector(NSResponder.insertNewline(_:)):
-                if textView.hasMarkedText() { return false }
-                let flags = NSApp.currentEvent?.modifierFlags ?? []
                 if flags.contains(.shift) || flags.contains(.option) {
                     textView.insertNewlineIgnoringFieldEditor(nil)
                 } else {

@@ -18,7 +18,7 @@ enum Main {
             exit(code)
         }
         if let i = CommandLine.arguments.firstIndex(of: "--render-pet"), i + 1 < CommandLine.arguments.count {
-            MainActor.assumeIsolated { PetRender.run(CommandLine.arguments[i + 1]) }
+            _ = MainActor.assumeIsolated { PetRender.run(CommandLine.arguments[i + 1]) }
             return
         }
         // Writing to a CLI that already exited must not end the app.
@@ -50,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Setup: until Claude or Codex is installed and signed in, the shortcut opens it instead.
     var setupWindow: SetupWindowController?
     var providerReady = true
+    private var checkOnFirstOpen = false
     var settingsWindow: NSWindow?
     var onboarding: OnboardingWindowController?
     var pet: PetController?
@@ -77,13 +78,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.side?.conceal()
             guard self.onboarding != nil else { return }
             let close = DispatchWorkItem { [weak self] in
-                guard let self, !self.panel.panel.isVisible else { return }
+                guard let self, !self.panel.isVisible else { return }
                 self.onboarding?.close()
             }
             self.onboardingTimeout = close
             DispatchQueue.main.asyncAfter(deadline: .now() + 180, execute: close)
         }
         panel.onShow = { [weak self] in
+            if self?.checkOnFirstOpen == true {
+                self?.checkOnFirstOpen = false
+                self?.checkStartupProviders()
+            }
             self?.onboardingTimeout?.cancel()
             guard let self, self.sideOpen, let side = self.side else { return }
             side.reveal()
@@ -93,11 +98,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard let self else { return e }
             // The side chat opened or closed: from the main window or the side chat.
-            if ShortcutKind.sideChat.matches(e), self.panel.panel.isKeyWindow || self.side?.panel.isKeyWindow == true {
+            if ShortcutKind.sideChat.matches(e), self.panel.isKeyWindow || self.side?.panel.isKeyWindow == true {
                 self.toggleSideChat()
                 return nil
             }
-            guard self.panel.panel.isKeyWindow else { return e }
+            guard self.panel.isKeyWindow else { return e }
             if ShortcutKind.newChat.matches(e) { self.newChat(); return nil }
             if ShortcutKind.temporaryChat.matches(e) { self.newTemporaryChat(); return nil }
             if ShortcutKind.history.matches(e) { self.toggleHistory(); return nil }
@@ -118,7 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             OpenMenu.current?.cancelTracking()
             guard let self else { return }
             // Settings left open behind other apps doesn't come along.
-            if !NSApp.isActive, self.panel.panel.isVisible == false {
+            if !NSApp.isActive, self.panel.isVisible == false {
                 self.settingsWindow?.orderOut(nil)
                 self.pet?.setInSettings(false)
             }
@@ -127,7 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // onboarding; the bar glows so it's easy to find. Then as usual.
             if let o = self.onboarding, o.waitingForShortcut, self.providerReady,
                self.side?.panel.isVisible != true {
-                if !self.panel.panel.isVisible { self.panel.show() }
+                if !self.panel.isVisible { self.panel.show() }
                 o.shortcutUsed()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.model.spotlight += 1 }
                 return
@@ -137,31 +142,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // First run, or both providers gone: setup.
         // First launch ever (nothing set up yet): setup, then the onboarding,
         // even with Claude or Codex already signed in.
-        let firstRun = !Settings.loginItemConfigured
-        model.checkConnected { connected in
-            self.providerReady = !connected.isEmpty
-            if connected.isEmpty || firstRun { self.showSetup() }
-        }
-        // The CLIs brought up to date: 5 s after a new TapChat starts (just
-        // updated, or installed), else daily, a minute after launch.
-        // (First run: setup offers updates itself, then updates on Done.)
-        if firstRun {
-        } else if ToolUpdates.newApp {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { ToolUpdates.update() }
+        let startInSetup = !Settings.loginItemConfigured || CommandLine.arguments.contains("--setup")
+        let openAtLaunch = model.hotkeyProblem != nil || ProcessInfo.processInfo.systemUptime > 180
+        // Setup already checks both providers. On first launch let it
+        // own the probes and show its window without waiting for a CLI.
+        if startInSetup {
+            providerReady = false
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 60) { ToolUpdates.updateIfDue() }
+            // No CLI login subprocesses at a quiet login. The first panel
+            // shares its provider probe with didShow and the model picker.
+            checkOnFirstOpen = !openAtLaunch
+            if openAtLaunch { checkStartupProviders() }
+            ToolUpdates.scheduleAfterLaunch()
         }
         OpenMenu.onShortcut = { [weak self] in _ = self?.hideChatWindows() }
         if Settings.showInDock { NSApp.setActivationPolicy(.regular) }
         buildMainMenu()
         buildStatusItem()
-        ModelCatalog.shared.refreshIfStale()
         DebugHooks.install(self)
         setUpLoginItem()
         if Settings.pet { setPet(true) }
         // Opened by hand (Spotlight, Launchpad, Finder): show the window. At
         // login it stays out of the way until the shortcut.
-        if !firstRun, model.hotkeyProblem != nil || ProcessInfo.processInfo.systemUptime > 180 { panel.show() }
+        if startInSetup { showSetup() }
+        else if openAtLaunch { panel.show() }
+    }
+
+    private func checkStartupProviders() {
+        ProviderAccess.shared.check(force: false) { [weak self] ready in
+            guard let self else { return }
+            self.providerReady = !ready.isEmpty
+            if ready.isEmpty { self.showSetup() }
+        }
     }
 
     // Open at Login is on unless turned off in Settings.
@@ -193,9 +205,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func setPet(_ on: Bool) {
         if on, let pet { pet.comeBackIfAway(); return }
         if on, pet == nil {
-            pet = PetController(model: model, panel: panel, toggleChat: { [weak self] in
+            pet = PetController(model: model, panel: panel, toggleChat: { [weak self] petFrame in
                 guard let self else { return }
-                if self.providerReady { self.panel.toggle() } else { self.showSetup() }
+                if self.providerReady { self.panel.toggle(avoiding: petFrame) } else { self.showSetup() }
             }, sideVisible: { [weak self] in self?.side?.panel.isVisible == true },
             turnOff: { [weak self] in
                 Settings.pet = false
@@ -353,7 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             o.onShortcutChange = { [weak self] in self?.applyHotkey() }
             o.onClose = { [weak self] in self?.onboarding = nil }
             o.barFrame = { [weak self] in
-                guard let self, self.panel.panel.isVisible else { return nil }
+                guard let self, self.panel.isVisible else { return nil }
                 return self.panel.barFrame
             }
             onboarding = o
@@ -411,7 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func hideChatWindows() -> Bool {
-        if panel.panel.isVisible {
+        if panel.isVisible {
             panel.hide()
         } else if let side, side.panel.isVisible {
             side.conceal()
@@ -438,6 +450,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func stop() { model.stop() }
 
     @objc func showSettings() {
+        // A hidden login launch needs neither provider's model list.
+        // The first chat or Settings window refreshes it if necessary.
         // Hidden for a while: opening Settings brings the pet back.
         pet?.comeBackIfAway()
         pet?.settingsOpened()
@@ -470,8 +484,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         // Signed in or out elsewhere since: Settings shows what's connected,
         // with current usage.
-        model.checkConnected()
-        model.refreshUsage()
+        model.checkConnected { [weak self] ready in
+            ModelCatalog.shared.refreshIfStale(ready)
+            self?.model.refreshUsage()
+        }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
         updatePetPreview()
@@ -483,7 +499,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
         pet?.setInSettings(false)
+        // Closing Settings can release the hosting tree, including previews.
+        // The selected tab and preference values live outside the window.
+        settingsWindow = nil
     }
 }
 
@@ -515,16 +535,20 @@ struct SettingsView: View {
     @State private var showSpeed = Settings.showSpeed
     @State private var memoryOn = Settings.memory
     @State private var shareContext = Settings.shareContext
+    @State private var autoMemory = Settings.autoMemory
     @State private var fileEditing = Settings.fileEditing
-    // The warning shown before file editing is turned on.
     @State private var confirmEditing = false
     @State private var petOn = Settings.pet
     @State private var petLook = PetLook.selected
     @State private var petLibrary: [(id: String, name: String)] = []
     @State private var creatingPet = false
+    @State private var deletingDesign = false
+    @State private var designError = false
     @State private var petEditor: PetEditor?
     @State private var petSwitch: Task<Void, Never>?
+    @State private var departure: Date?
     @State private var petFarewell: Date?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var refreshingModels = false
     @State private var modelRefreshStatus: String?
 
@@ -535,6 +559,7 @@ struct SettingsView: View {
     }
     @State private var sideKnowsMain = Settings.sideKnowsMain
     @State private var petEnergy = PetEnergy.current
+    @State private var petMovement = PetMovement.current
     @State private var previewLook = PetLook.current
     @State private var petReaction = PetPreviewReaction()
     @State private var petPace = PetPace.current
@@ -588,14 +613,6 @@ struct SettingsView: View {
         }
     }
 
-    private func setFileEditing(_ on: Bool) {
-        fileEditing = on
-        Settings.fileEditing = on
-        // The CLIs started ahead run with or without it.
-        ClaudeRunner.shared.discardSpare()
-        CodexRunner.shared.discardSpare()
-    }
-
     // A pet file, checked; what's wrong with it, if anything, in an alert.
     private func importPet() {
         let panel = NSOpenPanel()
@@ -617,11 +634,12 @@ struct SettingsView: View {
     }
 
     // Settings in tabs, each short (it had become one long list): General,
-    // Appearance, Chat, Pet and Advanced. The last tab shown opens again.
+    // Appearance, Chat, Pet, Privacy and Advanced. The last tab shown opens again.
     @AppStorage("settingsTab") private var tab = "general"
     private static let tabs: [(id: String, title: String, icon: String)] = [
         ("general", "General", "gearshape"), ("appearance", "Appearance", "paintbrush"),
         ("chat", "Chat", "bubble.left.and.text.bubble.right"), ("pet", "Pet", "pawprint"),
+        ("privacy", "Privacy", "hand.raised"),
         ("advanced", "Advanced", "wrench.and.screwdriver"),
     ]
 
@@ -653,6 +671,7 @@ struct SettingsView: View {
             case "appearance": appearanceTab
             case "chat": chatTab
             case "pet": petTab
+            case "privacy": privacyTab
             case "advanced": advanced
             default: general
             }
@@ -826,74 +845,16 @@ struct SettingsView: View {
             Section("Side chats") {
                 Toggle(isOn: $sideKnowsMain) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Side chats know the main chat")
-                        Text("Your questions in a side chat are answered with the main chat in mind.")
+                        Text("Share main chat context with side chats")
+                        Text("Questions in side chats are answered with the main chat in mind.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 .onChange(of: sideKnowsMain) { Settings.sideKnowsMain = sideKnowsMain }
             }
-            Section("Memory and privacy") {
-                // Memory: one row; what it remembers is under Edit.
-                // A plain Toggle (as the rows above), so its switch is the same size.
-                Toggle(isOn: $memoryOn) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Use memory")
-                            Text("Remembers your notation and preferences across chats.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Edit…") { showMemories = true }
-                            .disabled(!memoryOn)
-                    }
-                }
-                .onChange(of: memoryOn) {
-                    Settings.memory = memoryOn
-                    // In or out of the instructions: the CLIs started ahead change with it.
-                    ClaudeRunner.shared.discardSpare()
-                    CodexRunner.shared.discardSpare()
-                }
-                Toggle(isOn: $shareContext) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Share time and rough location")
-                        Text("Sends the time and your Mac's time zone and region, so answers about dates, weather or places fit. No location access.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .onChange(of: shareContext) { Settings.shareContext = shareContext }
-            }
-            Section("Files") {
-                // Turning it on goes through a warning first; off is at once.
-                Toggle(isOn: Binding(get: { fileEditing }, set: { on in
-                    if on { confirmEditing = true } else { setFileEditing(false) }
-                })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Allow file editing")
-                        Text("Lets Claude and Codex change files and run commands on your Mac when you ask. Each change asks you first.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if fileEditing {
-                            Label("Approved changes happen right away and can't always be undone. Only allow what you understand.", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption).foregroundStyle(.orange)
-                        }
-                    }
-                }
-                .alert("Allow file editing?", isPresented: $confirmEditing) {
-                    Button("Turn On") { setFileEditing(true) }
-                    Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text("""
-                        Claude and Codex will be able to read, change, create and delete files on your Mac and run commands, wherever you point them.
-
-                        TapChat asks you before every change and command, and shows what it is. But once you allow something it happens right away, and it can't always be undone.
-
-                        Read each request before allowing it, keep backups of anything important, and don't allow commands you don't understand.
-                        """)
-                }
-            }
             // Both connected: what happens when one runs out. One: its usage,
             // and connecting the other.
-            let shown = [Provider.claude, .codex].filter { model.connected?.contains($0) ?? true }
+            let shown = [Provider.claude, .codex].filter { model.connected?.contains($0) == true }
             Section(shown.count == 2 ? "When a provider hits its usage limit" : "Usage") {
                 if shown.count == 2 {
                     Toggle("Switch to the other provider automatically", isOn: $autoFallback)
@@ -935,43 +896,137 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
 
-    private var petTab: some View {
+    private var privacyTab: some View {
         Form {
             Section {
-                Toggle("Show pet", isOn: $petOn)
+                Picker("File editing", selection: Binding(get: { fileEditing }, set: { enabled in
+                    if enabled { confirmEditing = true }
+                    else { fileEditing = false; model.setEditing(false) }
+                })) {
+                    Text("Off").tag(false)
+                    Text("All Chats").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .alert("Enable editing in all chats?", isPresented: $confirmEditing) {
+                    Button("Cancel", role: .cancel) {}
+                    Button("Enable for All Chats") {
+                        fileEditing = true
+                        model.setEditing(true)
+                    }
+                } message: {
+                    Text("Providers can run commands and change files in their workspace without asking. Review requests for wider access carefully. Changes may be permanent.")
+                }
+            } footer: {
+                Text(fileEditing ? "All chats, including side chats and future chats, can edit files." : "Chats can read attachments you add.")
+            }
+            Section {
+                Toggle("Use saved preferences", isOn: $memoryOn)
+                    .onChange(of: memoryOn) {
+                        Settings.autoMemory = autoMemory
+                        Settings.memory = memoryOn
+                        model.memorySettingsChanged()
+                    }
+                if memoryOn {
+                    Toggle("Learn from chats automatically", isOn: $autoMemory)
+                        .onChange(of: autoMemory) {
+                            Settings.autoMemory = autoMemory
+                            model.memorySettingsChanged()
+                        }
+                }
+                LabeledContent("Saved preferences") {
+                    Text("\(MemoryStore.shared.items.count)").foregroundStyle(.secondary)
+                    Button("Manage…") { showMemories = true }
+                }
+            } header: { Text("Memory") }
+            Section {
+                Toggle("Share time and approximate location", isOn: $shareContext)
+                    .onChange(of: shareContext) { Settings.shareContext = shareContext }
+            } header: { Text("Context") } footer: {
+                Text("Includes your Mac’s time, time zone and region.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var petTab: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                if petOn || departure != nil {
+                    PetPreview(look: previewLook, reaction: petReaction, energy: petEnergy.factor,
+                               pace: petPace.factor, active: petEditor == nil && !creatingPet, farewell: petFarewell, departure: departure)
+                        .frame(width: 130, height: 108)
+                        .clipped()
+                        .allowsHitTesting(petOn)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(petOn ? previewLook.name : "Desktop pet").font(.headline).lineLimit(1)
+
+                }
+                Spacer(minLength: 0)
+                Toggle("Show pet", isOn: $petOn).toggleStyle(.switch).fixedSize()
                     .onChange(of: petOn) {
                         Settings.pet = petOn
                         onPetChange(petOn)
-                        if petOn { petLibrary = PetLook.library() }
+                        if petOn {
+                            departure = nil
+                            petLibrary = PetLook.library()
+                            petReaction = .init(reduceMotion ? .welcome : .enter)
+                        } else if !reduceMotion {
+                            departure = Date()
+                        }
                     }
             }
+            .padding(.horizontal, 20)
+            .frame(minHeight: 108)
+            .task(id: departure) {
+                guard let start = departure else { return }
+                do { try await Task.sleep(for: .seconds(max(0, 1.15 + start.timeIntervalSinceNow))) }
+                catch { return }
+                if departure == start { departure = nil }
+            }
+            .background(Color(nsColor: .windowBackgroundColor))
+            Divider()
             if petOn {
-                Section("Appearance") {
-                    HStack {
-                        Button("Customize…") { petEditor = PetEditor(from: petLook) }
-                        Button("Import Pet…") { importPet() }
-                        Menu {
-                            Button("Create with AI…") { creatingPet = true }
-                        } label: {
-                            Text("Create Pet…")
-                        } primaryAction: {
-                            petEditor = PetEditor(from: "", creating: true)
+                Form {
+                    Section {
+                        HStack(spacing: 8) {
+                            Picker("Pet design", selection: $petLook) {
+                                Text("Sprout (default)").tag("")
+                                ForEach(petLibrary, id: \.id) { Text($0.name).tag($0.id) }
+                            }
+                            .onChange(of: petLook) { PetLook.selected = petLook }
+                            Button("Customize…") { petEditor = PetEditor(from: petLook) }
+                            if !petLook.isEmpty {
+                                Button(role: .destructive) { deletingDesign = true } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .help("Delete this design…")
+                                .accessibilityLabel("Delete pet design")
+                            }
                         }
-                        .fixedSize()
-                    }
-                    Picker("Pet design", selection: $petLook) {
-                        Text("Sprout (default)").tag("")
-                        ForEach(petLibrary, id: \.id) { Text($0.name).tag($0.id) }
-                    }
-                    if !petLook.isEmpty {
-                        Button("Remove Selected Pet") {
-                            PetLook.remove(petLook)
-                            petLook = ""
-                            petLibrary = PetLook.library()
+                        .alert("Delete “\(petLibrary.first { $0.id == petLook }?.name ?? "this design")”?", isPresented: $deletingDesign) {
+                            Button("Delete Design", role: .destructive) {
+                                do {
+                                    try PetLook.remove(petLook)
+                                    petLook = ""
+                                    petLibrary = PetLook.library()
+                                } catch { designError = true }
+                            }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("This moves the saved design to the Trash and switches back to Sprout.")
+                        }
+                        .alert("Couldn’t move the design to the Trash", isPresented: $designError) {
+                            Button("OK") {}
+                        }
+                        LabeledContent("Add a design") {
+                            Button("Import…") { importPet() }
+                            Menu("Create…") {
+                                Button("Design a Pet…") { petEditor = PetEditor(from: "", creating: true) }
+                                Button("Create with AI…") { creatingPet = true }
+                            }.fixedSize()
                         }
                     }
-                }
-                .onChange(of: petLook) { PetLook.selected = petLook }
                 Section("Behavior") {
                     Picker("Activity frequency", selection: $petPace) {
                         ForEach(PetPace.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -979,6 +1034,13 @@ struct SettingsView: View {
                     .onChange(of: petPace) { old, new in
                         PetPace.current = new
                         petReaction = .init(new.factor > old.factor ? .perk : .settle)
+                    }
+                    Picker("Movement", selection: $petMovement) {
+                        ForEach(PetMovement.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .onChange(of: petMovement) { old, new in
+                        PetMovement.current = new
+                        petReaction = .init(new.radius > old.radius ? .perk : .settle)
                     }
                     Picker("Liveliness", selection: $petEnergy) {
                         ForEach(PetEnergy.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -988,17 +1050,17 @@ struct SettingsView: View {
                         petReaction = .init(new.factor > old.factor ? .perk : .settle)
                     }
                 }
-                PetPreview(look: previewLook, reaction: petReaction, energy: petEnergy.factor, pace: petPace.factor,
-                           active: petEditor == nil && !creatingPet, farewell: petFarewell)
-                    .frame(height: 106)
-                    .frame(maxWidth: .infinity)
+                }
+                .formStyle(.grouped)
+            } else {
+                Spacer()
             }
         }
-        .formStyle(.grouped)
         .onAppear {
             petOn = Settings.pet
             petLook = PetLook.selected
             previewLook = PetLook.current
+            petReaction = .init(.welcome)
             petLibrary = PetLook.library()
         }
     }
@@ -1016,6 +1078,7 @@ struct SettingsView: View {
                 HStack {
                     Button("Set Up…", action: onSetup).fixedSize()
                     Button(refreshingModels ? "Checking…" : "Refresh Models") {
+                        model.checkConnected()
                         refreshingModels = true
                         modelRefreshStatus = nil
                         ModelCatalog.shared.refresh { providers in
@@ -1077,43 +1140,69 @@ struct SettingsView: View {
 struct MemoriesSheet: View {
     @Environment(\.dismiss) private var dismiss
     private var memory: MemoryStore { MemoryStore.shared }
+    @State private var draft = ""
+    @State private var original: String?
+    @State private var clear = false
+    @FocusState private var focused: Bool
+
+    private var valid: Bool {
+        guard let note = MemoryStore.cleaned(draft) else { return false }
+        return !memory.items.contains(note) && (original != nil || memory.items.count < MemoryStore.maxItems)
+    }
+
+    private func reset() { draft = ""; original = nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Memory").font(.headline)
-            Text("Noted from your chats after you close the window, and followed in new chats.")
-                .font(.caption).foregroundStyle(.secondary)
-            if memory.items.isEmpty {
-                Text("Nothing yet.")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 120)
-            } else {
-                List {
-                    ForEach(memory.items, id: \.self) { item in
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(item).textSelection(.enabled)
-                            Spacer()
-                            Button { memory.remove(item) } label: {
-                                Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
-                            }
-                            .buttonStyle(.plain)
-                            .help("Forget this")
-                        }
-                        .padding(.vertical, 2)
-                    }
+            Text("Saved preferences").font(.headline)
+            Text(memory.enabled ? "These preferences are included in your prompts. Avoid sensitive details." :
+                 "Memory is off. You can still manage the notes saved on this Mac.")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack {
+                TextField("For example, use metric units", text: $draft, axis: .vertical)
+                    .lineLimit(1...3).textFieldStyle(.roundedBorder).focused($focused)
+                if original != nil || !draft.isEmpty { Button("Cancel") { reset() } }
+                Button(original == nil ? "Add" : "Save") {
+                    if memory.saveNote(draft, replacing: original) { reset() }
+                }.disabled(!valid)
+            }
+            if draft.count > 300 {
+                Text("Use 300 characters or fewer.").font(.caption).foregroundStyle(.secondary)
+            } else if original == nil && memory.items.count >= MemoryStore.maxItems {
+                Text("Remove a preference to add another.").font(.caption).foregroundStyle(.secondary)
+            } else if let note = MemoryStore.cleaned(draft), note != original, memory.items.contains(note) {
+                Text("Already saved.").font(.caption).foregroundStyle(.secondary)
+            }
+            List {
+                ForEach(memory.items, id: \.self) { item in
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(item).textSelection(.enabled)
+                        Spacer()
+                        Button { original = item; draft = item; focused = true } label: {
+                            Image(systemName: "pencil")
+                        }.help("Edit preference").accessibilityLabel("Edit preference")
+                        Button { memory.remove(item); if original == item { reset() } } label: {
+                            Image(systemName: "trash")
+                        }.help("Forget preference").accessibilityLabel("Forget preference")
+                    }.buttonStyle(.borderless).padding(.vertical, 4)
                 }
-                .listStyle(.bordered(alternatesRowBackgrounds: false))
-                .frame(minHeight: 160)
+            }
+            .listStyle(.bordered(alternatesRowBackgrounds: false))
+            .overlay {
+                if memory.items.isEmpty { Text("No saved preferences").foregroundStyle(.secondary) }
             }
             HStack {
-                Button("Clear All") { memory.clear() }
-                    .disabled(memory.items.isEmpty)
+                Button("Clear All…") { clear = true }.disabled(memory.items.isEmpty)
+                    .alert("Forget all saved preferences?", isPresented: $clear) {
+                        Button("Clear All", role: .destructive) { memory.clear(); reset() }
+                        Button("Cancel", role: .cancel) {}
+                    } message: { Text("This leaves your chats intact.") }
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).disabled(!draft.isEmpty)
             }
         }
         .padding(20)
-        .frame(width: 400, height: 320)
+        .frame(width: 448, height: 370)
     }
 }
 

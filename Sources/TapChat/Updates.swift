@@ -137,7 +137,8 @@ struct UpdateSettings: View {
 
     var body: some View {
         Section("Updates") {
-            LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+            LabeledContent("Version", value: "\(version) (\(ToolUpdates.appVersion))")
             Toggle("Automatic updates", isOn: $automatic)
                 .onChange(of: automatic) { Settings.automaticUpdates = automatic; updates.synchronize() }
             Picker("Check frequency", selection: $frequency) {

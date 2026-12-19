@@ -44,8 +44,9 @@ struct Message: Codable, Identifiable, Hashable {
     var replies: [ReplyNote]?
     // Messages from before replies had notes: one quoted part.
     var quote: String?
-    // Parts marked with Highlight (shown with a background), as text.
+    // Text-only highlights from older chats and from user messages.
     var highlights: [String]?
+    var answerHighlights: [AnswerHighlight]?
     // A question you edited: its other versions, each with what followed it
     // (answers, later questions, their own versions). The one shown is in
     // the chat itself, at `versionIndex` among them all.
@@ -55,6 +56,16 @@ struct Message: Codable, Identifiable, Hashable {
     var summary: String?
 
     var versionCount: Int { (versions?.count ?? 0) + 1 }
+}
+
+struct AnswerHighlight: Codable, Hashable {
+    // UTF-16 offsets into the rendered answer, including single-character math attachments.
+    let range: Range<Int>
+    let quote: String
+
+    func contains(_ other: AnswerHighlight) -> Bool {
+        range.lowerBound <= other.range.lowerBound && range.upperBound >= other.range.upperBound
+    }
 }
 
 // A reply to part of a message: the part, and what you say about it.
@@ -115,4 +126,27 @@ func titleFrom(_ text: String) -> String {
     let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
         .components(separatedBy: .newlines).first ?? ""
     return line.count > 60 ? String(line.prefix(57)) + "…" : line
+}
+
+
+extension ModelOption {
+    // Parse the CLI identifier rather than its localized label. Keep family order
+    // from the provider, but compare version components numerically within it.
+    static func featured(_ options: [Self]) -> [Self] {
+        var order: [String] = []
+        var best: [String: (version: [Int], option: Self)] = [:]
+        for option in options {
+            let slug = option.value.lowercased().components(separatedBy: "[").first ?? ""
+            let tokens = slug.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+            let words = tokens.filter { Int($0) == nil && !["codex", "gpt", "claude"].contains($0) }
+            guard !words.contains("haiku"), !words.contains("luna") else { continue }
+            let family = option.provider.rawValue + ":" + words.joined(separator: "-")
+            let version = tokens.compactMap { Int($0) }.filter { $0 < 10000 }
+            if let prior = best[family] {
+                guard prior.version.lexicographicallyPrecedes(version) else { continue }
+            } else { order.append(family) }
+            best[family] = (version, option)
+        }
+        return order.compactMap { best[$0]?.option }
+    }
 }

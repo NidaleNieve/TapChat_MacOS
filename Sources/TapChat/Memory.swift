@@ -40,6 +40,32 @@ final class MemoryStore {
             + items.map { "- " + $0 }.joined(separator: "\n")
     }
 
+    var canLearn: Bool { enabled && Settings.autoMemory }
+
+    func invalidateLearning() {
+        version += 1
+        onChange?()
+    }
+
+    static func cleaned(_ raw: String) -> String? {
+        let note = raw.split(whereSeparator: { $0.isNewline }).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return !note.isEmpty && note.count <= 300 ? note : nil
+    }
+
+    func saveNote(_ raw: String, replacing original: String?) -> Bool {
+        guard let note = Self.cleaned(raw), !items.contains(note) else { return false }
+        if let original {
+            guard let index = items.firstIndex(of: original) else { return false }
+            items[index] = note
+        } else {
+            guard items.count < Self.maxItems else { return false }
+            items.append(note)
+        }
+        changed()
+        return true
+    }
+
     func remove(_ item: String) {
         items.removeAll { $0 == item }
         changed()
@@ -59,8 +85,9 @@ final class MemoryStore {
 
     // A learning run's result, if nothing changed since it started.
     func apply(_ new: [String], from startVersion: Int) {
-        guard startVersion == version, new != items else { return }
-        items = Array(new.prefix(Self.maxItems))
+        guard canLearn, startVersion == version, new != items else { return }
+        var unique = Set<String>()
+        items = Array(new.filter { unique.insert($0).inserted }.prefix(Self.maxItems))
         changed()
     }
 
@@ -116,17 +143,23 @@ final class MemoryStore {
         return lines.isEmpty ? nil : lines
     }
 
-    // The part of a chat not read yet (with a little before it for
-    // context): your messages in full, answers shortened. At most ~12,000
+    // Only pending turns. User messages in full, answers shortened. At most ~12,000
     // characters, the latest kept.
     static func transcript(_ messages: [Message], from start: Int) -> String? {
-        let from = max(0, min(start, messages.count) - 2)
-        let part = messages[from...].filter { $0.error == nil && !$0.text.isEmpty }
-        guard part.contains(where: { $0.role == .user }) else { return nil }
-        var text = part.map { m in
-            m.role == .user ? "User: " + String(m.text.prefix(3000)) : "Assistant: " + String(m.text.prefix(800))
-        }.joined(separator: "\n\n")
-        if text.count > 12_000 { text = "…" + String(text.suffix(12_000)) }
-        return text
+        let from = max(0, min(start, messages.count))
+        var parts = [String]()
+        var length = 0
+        var hasUser = false
+        for m in messages[from...].reversed() where m.error == nil && !m.text.isEmpty {
+            let user = m.role == .user
+            hasUser = hasUser || user
+            let part = (user ? "User: " : "Assistant: ") + String(m.text.prefix(user ? 3000 : 800))
+            length += part.count + (parts.isEmpty ? 0 : 2)
+            parts.append(part)
+            if length > 12_000 { break }
+        }
+        guard hasUser else { return nil }
+        let text = parts.reversed().joined(separator: "\n\n")
+        return length > 12_000 ? "…" + String(text.suffix(12_000)) : text
     }
 }

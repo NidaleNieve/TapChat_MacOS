@@ -129,7 +129,6 @@ let dropZoneHeight: CGFloat = 84
 // SwiftUI, so the box and its text always move together. Where there's no
 // glass, clicks go through to the apps behind.
 final class PanelController: NSObject, NSWindowDelegate {
-    let panel: ChatPanel
     let model: ChatModel
     private var adjusting = false
     private var drag: (edge: ResizeEdge, frame: NSRect, mouse: CGPoint)?
@@ -150,9 +149,31 @@ final class PanelController: NSObject, NSWindowDelegate {
         self.model = model
         self.parent = parent
         isSide = parent != nil
-        panel = ChatPanel(contentRect: NSRect(x: 0, y: 0, width: 500, height: 600),
-                          styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: true)
         super.init()
+        model.onLayoutChange = { [weak self] in self?.updatePassThrough() }
+        model.onHide = { [weak self] in self?.hide() }
+        model.onDropped = { [weak self] in self?.endDropZone() }
+        model.clearSelection = { [weak self] in
+            guard let tv = self?.loadedPanel?.firstResponder as? NSTextView, !(tv is ComposerNSTextView) else { return }
+            tv.setSelectedRange(NSRange(location: tv.selectedRange().location, length: 0))
+        }
+    }
+
+    // Login, global shortcuts and Sprout's visibility checks don't need a
+    // backing window or a services registration until the first presentation.
+    private(set) var loadedPanel: ChatPanel?
+    var isVisible: Bool { loadedPanel?.isVisible == true }
+    var isKeyWindow: Bool { loadedPanel?.isKeyWindow == true }
+    var panel: ChatPanel {
+        if let loadedPanel { return loadedPanel }
+        let window = makeWindow()
+        loadedPanel = window
+        return window
+    }
+
+    private func makeWindow() -> ChatPanel {
+        let panel = ChatPanel(contentRect: NSRect(x: 0, y: 0, width: 500, height: 600),
+                          styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: true)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -164,43 +185,43 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.animationBehavior = .utilityWindow
         panel.delegate = self
-        let root = RootView(model: model, onResize: { [weak self] edge, phase in self?.resize(edge, phase) })
-        let host = NSHostingView(rootView: root)
-        host.sizingOptions = []
-        panel.contentView = host
-        model.onLayoutChange = { [weak self] in self?.updatePassThrough() }
-        model.onHide = { [weak self] in self?.hide() }
-        model.onDropped = { [weak self] in self?.endDropZone() }
-        model.clearSelection = { [weak self] in
-            guard let tv = self?.panel.firstResponder as? NSTextView, !(tv is ComposerNSTextView) else { return }
-            tv.setSelectedRange(NSRange(location: tv.selectedRange().location, length: 0))
-        }
         panel.onImport = { [weak model] pb in model?.importFromDevice(pb) ?? false }
         panel.onClickToType = { [weak model] in model?.focusToken += 1 }
         // macOS asks an app's windows whether they can take an iPhone import
         // only for types the app registered: without this, Import from iPhone
         // stays greyed out however the window answers.
         NSApp.registerServicesMenuSendTypes([.string], returnTypes: Attachments.deviceImportTypes)
+        return panel
     }
 
     // The shortcut: shows the window, or hides it whenever it's on screen,
     // focused or not.
-    func toggle() {
-        if panel.isVisible { hide() } else { show() }
+    func toggle(avoiding pet: CGRect? = nil) {
+        if isVisible { hide() } else { show(avoiding: pet) }
     }
 
     // The History shortcut: opens History, or closes the window if History is showing.
     func toggleHistory() {
-        if panel.isVisible && model.showingHistory {
+        if isVisible && model.showingHistory {
             hide()
             return
         }
-        if !panel.isVisible { show() }
+        if !isVisible { show() }
         if !model.showingHistory { model.toggleHistory() }
     }
 
-    func show() {
-        if !panel.isVisible { placeWindow() }
+    private var hosted = false
+
+    func show(avoiding pet: CGRect? = nil) {
+        // At login the menu and shortcut can work without a view tree.
+        if !hosted {
+            let root = RootView(model: model, onResize: { [weak self] edge, phase in self?.resize(edge, phase) })
+            let host = NSHostingView(rootView: root)
+            host.sizingOptions = []
+            panel.contentView = host
+            hosted = true
+        }
+        if !isVisible { placeWindow(avoiding: pet) }
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         if !isSide { Haptics.windowVisible = true; onShow?() }
@@ -210,7 +231,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func hide(keepingSide: Bool = false) {
-        guard panel.isVisible else { return }
+        guard isVisible else { return }
         panel.orderOut(nil)
         model.selection = nil
         watchMouse(false)
@@ -235,16 +256,18 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     // A side chat out of sight while the main window is hidden, kept as it is.
     func conceal() {
-        guard panel.isVisible else { return }
+        guard isVisible else { return }
         panel.orderOut(nil)
         model.selection = nil
         watchMouse(false)
         model.dropZone = false
+        model.didHide()
     }
 
     // Back beside the main window, without taking the keyboard from it.
     func reveal() {
-        guard !panel.isVisible else { return }
+        guard !isVisible else { return }
+        model.resumeDisplay()
         panel.orderFront(nil)
         watchMouse(true)
         updatePassThrough()
@@ -276,7 +299,20 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     // The canvas: the glass's bottom centre at the anchor, as tall as the chat
     // window may get there.
-    func placeWindow(animated: Bool = false) {
+    static func clearingPet(_ frame: CGRect, pet: CGRect, visible: CGRect) -> CGRect {
+        let keepClear = pet.insetBy(dx: -18, dy: -16)
+        guard frame.intersects(keepClear) else { return frame }
+        let candidates = [
+            frame.offsetBy(dx: keepClear.minX - frame.maxX, dy: 0),
+            frame.offsetBy(dx: keepClear.maxX - frame.minX, dy: 0),
+            frame.offsetBy(dx: 0, dy: keepClear.maxY - frame.minY),
+            frame.offsetBy(dx: 0, dy: keepClear.minY - frame.maxY)
+        ]
+        func distance(_ r: CGRect) -> CGFloat { hypot(r.midX - frame.midX, r.midY - frame.midY) }
+        return candidates.filter { visible.contains($0) }.min { distance($0) < distance($1) } ?? frame
+    }
+
+    func placeWindow(animated: Bool = false, avoiding pet: CGRect? = nil) {
         if isSide, let parent { return placeBeside(parent) }
         let v = visible
         let w = min(glassWidth, v.width - 2 * shadowMargin)
@@ -285,8 +321,15 @@ final class PanelController: NSObject, NSWindowDelegate {
         // Room for the chat to open upward: at least 260 pt above the bar.
         anchor.y = min(max(anchor.y, v.minY), v.maxY - Self.roomAbove)
         let h = min(CGFloat(Settings.expandedHeight ?? Double(v.height * Self.defaultHeight)), v.maxY - anchor.y)
-        let frame = NSRect(x: anchor.x - w / 2 - shadowMargin, y: anchor.y - shadowMargin,
+        var frame = NSRect(x: anchor.x - w / 2 - shadowMargin, y: anchor.y - shadowMargin,
                            width: w + 2 * shadowMargin, height: h + 2 * shadowMargin).integral
+        // Only pet-initiated opens get this temporary offset. Leave saved
+        // placement alone and never shrink the chat to make room.
+        if let pet {
+            let glass = frame.insetBy(dx: shadowMargin, dy: shadowMargin)
+            let fit = Self.clearingPet(glass, pet: pet, visible: v.insetBy(dx: -1, dy: -1))
+            frame = fit.insetBy(dx: -shadowMargin, dy: -shadowMargin).integral
+        }
         model.canvasHeight = h
         guard frame != panel.frame else { return }
         adjusting = true
@@ -328,7 +371,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func updatePassThrough() {
-        guard panel.isVisible else { return }
+        guard isVisible else { return }
         let inside = glassRect.contains(NSEvent.mouseLocation)
         // While files are dragged, the whole canvas takes the drop.
         let through = !(inside || model.dropZone || drag != nil || NSEvent.pressedMouseButtons != 0 && !panel.ignoresMouseEvents)
@@ -351,14 +394,25 @@ final class PanelController: NSObject, NSWindowDelegate {
             return
         }
         let range = tv.selectedRange()
-        let text = (tv.string as NSString).substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+        let plain = (tv.string as NSString).substring(with: range)
+        let text = plain.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { withAnimation(.easeOut(duration: 0.15)) { model.selection = nil }; return }
         selectionView = tv
         selectionRange = range
         let place = selectionPlace(tv, range)
-        let quote = (tv.textStorage?.attributedSubstring(from: range).withLatex ?? text).trimmingCharacters(in: .whitespacesAndNewlines)
+        let exactQuote = tv.textStorage?.attributedSubstring(from: range).withLatex ?? plain
+        let quote = exactQuote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let messageID: UUID?
+        let answerHighlight: AnswerHighlight?
+        if let answer = tv as? MessageTextView {
+            messageID = answer.messageID
+            answerHighlight = AnswerHighlight(range: range.location..<NSMaxRange(range), quote: exactQuote)
+        } else {
+            messageID = model.messageId(showing: tv.string)
+            answerHighlight = nil
+        }
         let next = ChatModel.Selection(text: text, quote: quote, x: place.x, above: place.above, below: place.below,
-                                       messageId: model.messageId(showing: tv.string))
+                                       messageId: messageID, answerHighlight: answerHighlight)
         withAnimation(.easeOut(duration: 0.15)) { model.selection = next }
     }
 
@@ -405,7 +459,13 @@ final class PanelController: NSObject, NSWindowDelegate {
     private func watchMouse(_ on: Bool) {
         monitors.forEach(NSEvent.removeMonitor)
         monitors = []
-        guard on else { return }
+        guard on else {
+            selectionCheck?.cancel()
+            selectionCheck = nil
+            if model.replyBox == nil { selectionView = nil }
+            dragHasFiles = nil
+            return
+        }
         let pb = NSPasteboard(name: .drag)
         if let m = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved, handler: { [weak self] _ in
             self?.updatePassThrough()
@@ -428,7 +488,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         }) { monitors.append(m) }
         if let m = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] e in
             guard let self, e.window === self.panel else { return e }
-            DispatchQueue.main.async { self.followSelection() }
+            if self.selectionView != nil {
+                DispatchQueue.main.async { [weak self] in self?.followSelection() }
+            }
             // Over the selection bar or reply box: the chat beneath scrolls.
             let h = self.panel.contentView?.bounds.height ?? 0
             let p = CGPoint(x: e.locationInWindow.x, y: h - e.locationInWindow.y)

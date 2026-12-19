@@ -23,12 +23,18 @@ final class FileInfo: NSObject {
         s = (s as NSString).lastPathComponent
         s = s.replacingOccurrences(of: ":", with: "-")
         s = String(s.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
-        while s.hasPrefix(".") { s.removeFirst() }
-        if s.count > 120 {
-            let ext = (s as NSString).pathExtension
-            s = String(s.prefix(100)) + (ext.isEmpty ? "" : "." + ext)
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = String(s.drop(while: { $0 == "." || $0 == " " }))
+        guard !s.isEmpty, s != "/" else { return "file.txt" }
+        if s.utf8.count <= 240 && s.count <= 120 { return s }
+        let ext = (s as NSString).pathExtension
+        let suffix = !ext.isEmpty && ext.utf8.count <= 32 ? "." + ext : ""
+        var stem = ""
+        for c in s.dropLast(suffix.count).prefix(120 - suffix.count) {
+            if stem.utf8.count + c.utf8.count + suffix.utf8.count > 240 { break }
+            stem.append(c)
         }
-        return s.isEmpty ? "file.txt" : s
+        return (stem.isEmpty ? "file" : stem) + suffix
     }
 
     var ext: String { (name as NSString).pathExtension.lowercased() }
@@ -216,6 +222,8 @@ enum MadeFiles {
     // a half-written one at the end, or lines that are only a path into
     // TapChat's work folder (meaningless to the user; the card has it).
     static func clean(_ text: String) -> String {
+        // Most replies have no paths or file tags.
+        guard text.utf8.contains(47) || text.utf8.contains(60) else { return text }
         guard text.contains("<file") || text.contains(Paths.work.path) || text.contains("TapChat/work") else { return text }
         var t = text.replacingOccurrences(of: #"[ \t]*<file>[^<]*</file>[ \t]*\n?"#, with: "", options: .regularExpression)
         t = t.replacingOccurrences(of: #"<file>[^<]*$|<fil?e?$"#, with: "", options: .regularExpression)
@@ -228,7 +236,34 @@ enum MadeFiles {
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    // A cached file card may outlive its source. Validate again on click.
+    static func canOpen(_ url: URL) -> Bool {
+        guard FileInfo.safeToOpen(url.pathExtension), isRegularFile(url),
+              let values = try? url.resourceValues(forKeys: [.isAliasFileKey, .isExecutableKey]) else { return false }
+        return values.isAliasFile == false && values.isExecutable == false
+    }
+
+    private static func isRegularFile(_ url: URL) -> Bool {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return attributes?[.type] as? FileAttributeType == .typeRegular
+    }
+
+    // Copy to a sibling before atomically replacing the destination. A missing
+    // source, cancelled volume, or full disk must leave the original intact.
+    static func saveCopy(from source: URL, to destination: URL) throws {
+        guard isRegularFile(source) else { throw CocoaError(.fileReadUnknown) }
+        let fm = FileManager.default
+        let staging = destination.deletingLastPathComponent().appendingPathComponent(".tapchat-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: staging) }
+        try fm.copyItem(at: source, to: staging)
+        guard isRegularFile(staging), rename(staging.path, destination.path) == 0 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+    }
+
     private static var cache: [UUID: (Int, [URL])] = [:]
+
+    static func clearCache() { cache.removeAll() }
 
     static func of(_ m: Message) -> [URL] {
         guard m.role == .assistant, m.text.contains("/") else { return [] }
@@ -237,48 +272,53 @@ enum MadeFiles {
         let key = m.text.hashValue
         if let hit = cache[m.id], hit.0 == key { return hit.1 }
         let found = find(m.text, since: since)
+        if cache.count >= 256, let old = cache.keys.first { cache[old] = nil }
         cache[m.id] = (key, found)
         return found
     }
 
+    // Tagged paths take priority. Compile once, then stop matching as
+    // soon as the card limit is reached, even for very long answers.
+    private static let pathPatterns: [NSRegularExpression] = [
+        #"<file>\s*([^<]+?)\s*</file>"#, #"`([^`\n]+)`"#, #"\*\*([^*\n]+)\*\*"#,
+        #"\]\(([^)\s]+)\)"#, #"(?:^|\s)((?:~|/)[^\s`*]+)"#
+    ].map { try! NSRegularExpression(pattern: $0) }
+
     static func find(_ text: String, since: Date) -> [URL] {
-        // <file> tags (named on purpose: shown whenever they exist), then in
-        // backticks, in bold, link targets, and bare paths.
-        var tagged = Set<String>()
-        if let re = try? NSRegularExpression(pattern: #"<file>\s*([^<]+?)\s*</file>"#) {
-            let ns = text as NSString
-            for match in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-                var p = ns.substring(with: match.range(at: 1))
-                if p.hasPrefix("~/") { p = NSHomeDirectory() + p.dropFirst(1) }
-                tagged.insert(p)
-            }
-        }
-        let patterns = [#"<file>\s*([^<]+?)\s*</file>"#, #"`([^`\n]+)`"#, #"\*\*([^*\n]+)\*\*"#, #"\]\(([^)\s]+)\)"#, #"(?:^|\s)((?:~|/)[^\s`*]+)"#]
-        var candidates: [String] = []
-        for p in patterns {
-            guard let re = try? NSRegularExpression(pattern: p) else { continue }
-            let ns = text as NSString
-            for match in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) where match.numberOfRanges > 1 {
-                candidates.append(ns.substring(with: match.range(at: 1)))
-            }
-        }
+        let ns = text as NSString
+        let range = NSRange(location: 0, length: ns.length)
         var seen = Set<String>(), out: [URL] = []
-        let fm = FileManager.default
-        for raw in candidates {
-            var s = raw.trimmingCharacters(in: .whitespaces)
-            if s.hasPrefix("file://") { s = URL(string: s)?.path ?? s }
-            s = s.removingPercentEncoding ?? s
-            while let last = s.last, ".,:;)!?".contains(last) { s.removeLast() }
-            if s.hasPrefix("~/") { s = NSHomeDirectory() + s.dropFirst(1) }
-            guard s.hasPrefix("/"), !seen.contains(s) else { continue }
-            seen.insert(s)
-            var dir: ObjCBool = false
-            guard fm.fileExists(atPath: s, isDirectory: &dir), !dir.boolValue else { continue }
-            if !tagged.contains(s) {
-                guard let changed = (try? fm.attributesOfItem(atPath: s))?[.modificationDate] as? Date,
-                      changed >= since.addingTimeInterval(-2) else { continue }
+        for (index, re) in pathPatterns.enumerated() {
+            re.enumerateMatches(in: text, range: range) { match, _, stop in
+                guard let match else { return }
+                var path = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                if index == pathPatterns.count - 1 {
+                    while let last = path.last, ".,:;)!?".contains(last) { path.removeLast() }
+                }
+                var alternatives = [path]
+                if path.hasPrefix("file://") {
+                    guard let url = URL(string: path), url.host == nil || url.host == "" || url.host == "localhost" else { return }
+                    alternatives = [url.path]
+                } else if path.contains("%"), let decoded = path.removingPercentEncoding {
+                    // Prefer the literal path in code or tags, the URL form in links.
+                    alternatives = index == 3 ? [decoded, path] : [path, decoded]
+                }
+                for var value in alternatives {
+                    if value.hasPrefix("~/") { value = NSHomeDirectory() + value.dropFirst(1) }
+                    guard value.hasPrefix("/"), !value.contains("\0") else { continue }
+                    if seen.contains(value) { return }
+                    guard let attrs = try? FileManager.default.attributesOfItem(atPath: value),
+                          attrs[.type] as? FileAttributeType == .typeRegular else { continue }
+                    if index != 0 {
+                        guard let changed = attrs[.modificationDate] as? Date,
+                              changed >= since.addingTimeInterval(-2) else { return }
+                    }
+                    seen.insert(value)
+                    out.append(URL(fileURLWithPath: value, isDirectory: false))
+                    if out.count == 8 { stop.pointee = true }
+                    return
+                }
             }
-            out.append(URL(fileURLWithPath: s))
             if out.count == 8 { break }
         }
         return out

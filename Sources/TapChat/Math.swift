@@ -213,7 +213,13 @@ func delimited(_ tex: String) -> String { "\\(" + tex + "\\)" }
 
 /// A formula as a template image (it takes the colour it's shown in), and
 /// how far it reaches below the baseline: for a quote in a SwiftUI Text.
-private let mathImages = NSCache<NSString, MathImage>()
+private let mathImages: NSCache<NSString, MathImage> = {
+    let cache = NSCache<NSString, MathImage>()
+    cache.countLimit = 128
+    return cache
+}()
+
+func clearMathImages() { mathImages.removeAllObjects() }
 private final class MathImage { let image: NSImage; let descent: CGFloat; init(_ i: NSImage, _ d: CGFloat) { image = i; descent = d } }
 
 func mathImage(_ tex: String, size: CGFloat) -> (image: NSImage, descent: CGFloat)? {

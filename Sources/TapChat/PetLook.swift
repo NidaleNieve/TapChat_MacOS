@@ -28,6 +28,7 @@ struct PetFile: Codable {
         var shine: Bool?
         var handLength: Double? = nil
         var feetSize: Double? = nil
+        var eyeSize, eyeSpacing, eyeHeight, mouthWidth, mouthHeight, handWidth, footSpacing: Double?
     }
 }
 
@@ -38,6 +39,13 @@ struct PetLook: Equatable {
     var width: CGFloat = 1, height: CGFloat = 1
     var handLength: CGFloat = 1
     var feetSize: CGFloat = 1
+    var eyeSize: CGFloat = 1, eyeSpacing: CGFloat = 1, eyeHeight: CGFloat = 0
+    var mouthWidth: CGFloat = 1, mouthHeight: CGFloat = 0
+    var handWidth: CGFloat = 1, footSpacing: CGFloat = 1
+    // Avoid intersecting the eyes at the extremes of the face controls.
+    var mouthY: CGFloat { max(10 - mouthHeight, 7 * eyeSize - eyeHeight - (eyeDistance - 11) * 0.5) }
+    var eyeDistance: CGFloat { min(15.5 * eyeSpacing, 15.5 * width + 3) }
+    var footDistance: CGFloat { max(10 * feetSize, 18 * width * footSpacing) }
     var belly = true, shine = true
     var top = "sprout"
     var eyes = "round"
@@ -194,9 +202,9 @@ struct PetLook: Equatable {
         return try? JSONDecoder().decode(PetFile.self, from: data)
     }
 
-    static func remove(_ id: String) {
-        try? FileManager.default.removeItem(at: folder.appendingPathComponent(id))
-        if selected == id { selected = "" }
+    static func remove(_ id: String) throws {
+        guard !id.isEmpty, library().contains(where: { $0.id == id }) else { throw CocoaError(.fileNoSuchFile) }
+        try FileManager.default.trashItem(at: folder.appendingPathComponent(id), resultingItemURL: nil)
     }
 
     // MARK: Checking a file
@@ -238,6 +246,23 @@ struct PetLook: Equatable {
             if (0.65...1.4).contains(size) { look.feetSize = CGFloat(size) }
             else { problems.append("Feet size must be between 0.65 and 1.4.") }
         }
+        let body = file.body
+        func dimension(_ name: String, _ value: Double?, _ range: ClosedRange<Double>, _ initial: CGFloat = 1) -> CGFloat {
+            guard let value else { return initial }
+            guard range.contains(value) else {
+                problems.append("body.\(name) must be between \(range.lowerBound) and \(range.upperBound).")
+                return initial
+            }
+            return CGFloat(value)
+        }
+        let legacyEyes: CGFloat = file.eyes == "big" ? 1.3 : file.eyes == "small" ? 0.72 : 1
+        look.eyeSize = dimension("eyeSize", body?.eyeSize, 0.65...1.4, legacyEyes)
+        look.eyeSpacing = dimension("eyeSpacing", body?.eyeSpacing, 0.72...1.28)
+        look.eyeHeight = dimension("eyeHeight", body?.eyeHeight, -4...6, 0)
+        look.mouthWidth = dimension("mouthWidth", body?.mouthWidth, 0.65...1.4)
+        look.mouthHeight = dimension("mouthHeight", body?.mouthHeight, -6...4, 0)
+        look.handWidth = dimension("handWidth", body?.handWidth, 0.65...1.4, 1 + (look.handLength - 1) * 0.4)
+        look.footSpacing = dimension("footSpacing", body?.footSpacing, 0.7...1.3)
         if let top = file.top {
             if tops.contains(where: { $0.0 == top }) { look.top = top } else { problems.append("\"top\": \"\(top)\" isn't one of \(tops.map(\.0).joined(separator: ", ")).") }
         }
@@ -252,7 +277,9 @@ struct PetLook: Equatable {
         let keys = Set(lineKeys.map(\.0))
         for (key, list) in file.lines ?? [:] {
             guard keys.contains(key) else { warnings.append("Unknown line key \"\(key)\" ignored."); continue }
-            let kept = list.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            // Skip stage directions from older imports without rewriting their files.
+            let kept = list.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0.range(of: #"\*+[^*]+\*+"#, options: .regularExpression) == nil }
             if kept.isEmpty { warnings.append("Lines for \"\(key)\" are empty, so the built-in ones stay."); continue }
             for line in kept where line.count > 60 { problems.append("A line for \"\(key)\" is over 60 characters: \"\(line.prefix(40))…\"") }
             look.lines[key] = kept
@@ -323,12 +350,13 @@ struct PetLook: Equatable {
             - "colors": hex colors ("#RRGGBB"). The body is a soft rounded gumdrop with little arms and feet, drawn with gradients.
             \(colorNotes.map { "    - \"\($0.0)\": \($0.1) (default \(defaultColors[$0.0]!))" }.joined(separator: "\n"))
             - "body": { "width": 0.8 to 1.25 (1 = normal), "height": 0.8 to 1.25, "belly": true/false (a lighter belly patch), "shine": true/false (a glossy highlight) }
+            - Optional body controls: eyeSize, mouthWidth, handLength, handWidth and feetSize (0.65 to 1.4), eyeSpacing (0.72 to 1.28), footSpacing (0.7 to 1.3), eyeHeight (-4 to 6), mouthHeight (-6 to 4). Heights are offsets, positive moves up. eyeSize overrides eyes.
             - "top": what's on its head, one of:
             \(tops.map { "    - \"\($0.0)\": \($0.1)" }.joined(separator: "\n"))
             - "eyes": one of \(eyeStyles.map { "\"\($0.0)\" (\($0.1))" }.joined(separator: ", ")).
             - "cheeks": true/false (blush).
             - "activity": how often it does tricks on its own, 0.25 (calm) to 3 (very lively); 1 is the default (a trick every 14 to 34 seconds).
-            - "lines": what it says, by moment. Each key has a list of short lines (at most 60 characters, ideally under 30; emoji welcome); one is picked at random, without repeats until all have been used. Give 3 to 8 lines for the moments that matter for its personality; keys left out keep the built-in lines. The keys:
+            - "lines": only spoken words, without stage directions or asterisks. Each key has a list of short lines (at most 60 characters, ideally under 30; use plain words without emoji); one is picked at random, without repeats until all have been used. Give 3 to 8 lines for the moments that matter for its personality; keys left out keep the built-in lines. The keys:
             \(lineKeys.map { "    - \"\($0.0)\": \($0.1)" }.joined(separator: "\n"))
 
             An example (a pale blue bunny):
@@ -385,8 +413,47 @@ enum PetPace: String, CaseIterable {
     }
 }
 
-// How expressive its idle movement is. Activity frequency controls when
-// it starts a little activity, independently of how it moves.
+// Autonomous walking, separate from in-place activities and reactions.
+enum PetMovement: String, CaseIterable {
+    case none, less, normal, more
+
+    static var current: PetMovement {
+        get { UserDefaults.standard.string(forKey: "petMovement").flatMap(PetMovement.init) ?? .normal }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: "petMovement")
+            NotificationCenter.default.post(name: changed, object: nil)
+        }
+    }
+
+    static let changed = Notification.Name("PetMovementChanged")
+    var title: String { rawValue.capitalized }
+
+    var radius: CGFloat {
+        switch self {
+        case .none: 0
+        case .less: 45
+        case .normal: 85
+        case .more: 180
+        }
+    }
+
+    var walkChance: Double {
+        switch self {
+        case .none: 0
+        case .less: 0.06
+        case .normal: 0.13
+        case .more: 0.25
+        }
+    }
+
+    func limits(around home: CGFloat, inside screen: ClosedRange<CGFloat>) -> ClosedRange<CGFloat> {
+        let center = min(max(home, screen.lowerBound), screen.upperBound)
+        return max(center - radius, screen.lowerBound)...min(center + radius, screen.upperBound)
+    }
+}
+
+// How expressive reactions are. Activity frequency controls when a pet
+// starts an activity, independently of how it moves.
 enum PetEnergy: String, CaseIterable {
     case calm, balanced, lively
 
@@ -436,13 +503,15 @@ enum PetTalk: String, CaseIterable {
 }
 
 // The look's colors, ready to draw with.
-struct PetColors {
+struct PetColors: Equatable {
+    let originalLeaf: Bool
     let top, bottom, edge, limb, foot, belly, cheek, ink, mouth, tongue, accessory, accent: Color
 
     init(_ look: PetLook) {
         func c(_ key: String) -> Color { Color(hex: look.colors[key] ?? "") ?? Color(hex: PetLook.defaultColors[key]!)! }
         top = c("bodyTop"); bottom = c("bodyBottom"); edge = c("outline"); limb = c("limbs"); foot = c("feet")
         belly = c("belly"); cheek = c("cheeks"); ink = c("eyes"); mouth = c("mouth"); tongue = c("tongue")
+        originalLeaf = look.colors["top"]?.uppercased() == PetLook.defaultColors["top"] && look.colors["topAccent"]?.uppercased() == PetLook.defaultColors["topAccent"]
         accessory = c("top"); accent = c("topAccent")
     }
 }

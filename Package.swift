@@ -19,6 +19,7 @@ let package = Package(
                 // Sparkle.framework is bundled in Contents/Frameworks.
                 .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
             ]
-        )
+        ),
+        .testTarget(name: "TapChatTests", dependencies: ["TapChat"])
     ]
 )

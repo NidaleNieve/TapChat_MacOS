@@ -51,7 +51,7 @@ func selfTest(_ args: [String]) {
             case .status(let s): if let s { print("  status: \(s)") }
             case .usage(let u): print("  usage: \(u.summary) reached=\(u.limitReached)")
             case .approval(let a):
-                print("  approval [\(a.kind.rawValue) \(a.scope)] \(a.title): \(a.detail.prefix(300))")
+                print("  approval [\(a.kind.rawValue)] \(a.title): \(a.detail.prefix(300))")
                 a.respond(editPrompt == nil ? .deny : .allow)
             }
         }

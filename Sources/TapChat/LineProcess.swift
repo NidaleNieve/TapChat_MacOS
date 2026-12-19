@@ -16,6 +16,7 @@ final class LineProcess {
     // and a CLI that stops reading can't freeze the app.
     private let writes = DispatchQueue(label: "TapChat.stdin", qos: .userInitiated)
     private var outputClosed = false
+    private var errorsClosed = false
     private var exitCode: Int32?
     private var finished = false
 
@@ -46,7 +47,12 @@ final class LineProcess {
             let data = handle.availableData
             DispatchQueue.main.async {
                 guard let self else { return }
-                if data.isEmpty { handle.readabilityHandler = nil; return }
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    self.errorsClosed = true
+                    self.finishIfDone()
+                    return
+                }
                 self.stderrData.append(data)
                 // Only the end is ever shown: a chatty CLI can't fill memory.
                 if self.stderrData.count > 128 << 10 { self.stderrData = Data(self.stderrData.suffix(64 << 10)) }
@@ -57,12 +63,22 @@ final class LineProcess {
             DispatchQueue.main.async {
                 self?.exitCode = code
                 self?.finishIfDone()
+                // A child of the CLI can inherit the pipes and hold them open.
+                if self?.finished == false {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                        guard let self, !self.finished else { return }
+                        self.errors.fileHandleForReading.readabilityHandler = nil
+                        self.errorsClosed = true
+                        if !self.outputClosed { self.received(Data()) } else { self.finishIfDone() }
+                    }
+                }
             }
         }
         try process.run()
     }
 
     private func received(_ data: Data) {
+        guard !finished else { return }
         if data.isEmpty {
             output.fileHandleForReading.readabilityHandler = nil
             if !buffer.isEmpty, let line = String(data: buffer, encoding: .utf8) { onLine?(line) }
@@ -87,24 +103,39 @@ final class LineProcess {
     }
 
     private func finishIfDone() {
-        guard !finished, outputClosed, let code = exitCode else { return }
+        guard !finished, outputClosed, errorsClosed, let code = exitCode else { return }
         finished = true
-        let err = String(data: stderrData, encoding: .utf8) ?? ""
+        let err = String(decoding: stderrData, as: UTF8.self)
         onExit?(code, err)
         onLine = nil
         onExit = nil
     }
 
-    func write(_ line: String) {
-        guard process.isRunning, let data = (line + "\n").data(using: .utf8) else { return }
-        let handle = input.fileHandleForWriting
-        writes.async { try? handle.write(contentsOf: data) }
+    // Snapshot Foundation's mutable strings, dictionaries and arrays before
+    // crossing queues. Native Swift strings (including base64) share storage.
+    private static func snapshot(_ value: Any) throws -> any Sendable {
+        switch value {
+        case let text as String: return text
+        case let number as NSNumber where number.doubleValue.isFinite: return number
+        case let null as NSNull: return null
+        case let object as [String: Any]: return try object.mapValues(snapshot)
+        case let array as [Any]: return try array.map(snapshot)
+        default: throw CocoaError(.propertyListWriteInvalid)
+        }
     }
 
     func writeJSON(_ object: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: object),
-              let s = String(data: data, encoding: .utf8) else { return }
-        write(s)
+        guard process.isRunning, let message = try? object.mapValues(Self.snapshot) else { return }
+        let handle = input.fileHandleForWriting
+        // Use the same serial queue as closeInput. Encode only once and
+        // append the delimiter directly, without a second UTF-8 round trip.
+        writes.async {
+            autoreleasepool {
+                guard var data = try? JSONSerialization.data(withJSONObject: message) else { return }
+                data.append(0x0A)
+                try? handle.write(contentsOf: data)
+            }
+        }
     }
 
     // After whatever was written before it.

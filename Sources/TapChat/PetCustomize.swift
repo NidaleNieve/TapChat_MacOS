@@ -19,7 +19,16 @@ struct PetCustomizeSheet: View {
     @State private var eyes = Color.black
     @State private var cheekColor = Color.pink
     @State private var top = "sprout"
-    @State private var eyeStyle = "round"
+    private enum Page: String, CaseIterable { case colors = "Colors", head = "Head", face = "Face", body = "Body", limbs = "Limbs" }
+    @State private var page: Page = .colors
+    @State private var eyeSize = 1.0
+    @State private var eyeSpacing = 1.0
+    @State private var eyeHeight = 0.0
+    @State private var mouthWidth = 1.0
+    @State private var mouthHeight = 0.0
+    @State private var handWidth = 1.0
+    @State private var footSpacing = 1.0
+    private var eyeStyle: String { eyeSize < 0.85 ? "small" : eyeSize > 1.15 ? "big" : "round" }
     @State private var cheeks = true
     @State private var belly = true
     @State private var shine = true
@@ -32,6 +41,7 @@ struct PetCustomizeSheet: View {
     @State private var problem: String?
     // Body and top colors as chosen, so the derived shades follow only real changes.
     @State private var loaded = false
+    @State private var original: PetFile?
 
     // Ready-made color sets: body, what's on its head.
     static let presets: [(String, String, String)] = [
@@ -47,64 +57,44 @@ struct PetCustomizeSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(creating ? "Create Pet" : "Customize Pet").font(.headline)
-            HStack(alignment: .center, spacing: 18) {
+            HStack {
+                Text(creating ? "Create Pet" : "Customize Pet").font(.headline)
+                Spacer()
+                TextField("Name", text: $name).frame(width: 210)
+            }
+            HStack(alignment: .top, spacing: 18) {
                 PetPreview(look: look)
-                    .frame(width: 174, height: 168)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.05)))
-                Form {
-                    TextField("Name", text: $name)
-                    LabeledContent {
-                        HStack(spacing: 5) {
-                            ForEach(Self.presets, id: \.0) { preset in
-                                Button { apply(preset) } label: {
-                                    Circle().fill(Color(hex: preset.1) ?? .pink)
-                                        .overlay(Circle().fill(Color(hex: preset.2) ?? .green).frame(width: 7, height: 7).offset(y: -6))
-                                        .overlay(Circle().stroke(Color.primary.opacity(0.2), lineWidth: 0.5))
-                                        .frame(width: 18, height: 18)
-                                }
-                                .buttonStyle(.plain)
-                                .help(preset.0)
-                            }
+                    .frame(width: 180, height: 262)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.primary.opacity(0.05)))
+                VStack(spacing: 16) {
+                    Picker("Customize", selection: $page) {
+                        ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden()
+                    switch page {
+                    case .colors: paletteControls
+                    case .head: headControls
+                    case .face:
+                        adjustment("Eye size", $eyeSize, 0.65...1.4)
+                        adjustment("Eye spacing", $eyeSpacing, 0.72...1.28)
+                        adjustment("Eye height", $eyeHeight, -4...6, center: 0)
+                        adjustment("Mouth width", $mouthWidth, 0.65...1.4)
+                        adjustment("Mouth height", $mouthHeight, -6...4, center: 0)
+                    case .body:
+                        adjustment("Width", $width, 0.8...1.25)
+                        adjustment("Height", $height, 0.8...1.25)
+                        HStack(spacing: 18) {
+                            Toggle("Blush", isOn: $cheeks)
+                            Toggle("Belly", isOn: $belly)
+                            Toggle("Shine", isOn: $shine)
                         }
-                        .padding(.vertical, 4)
-                        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] }
-                    } label: {
-                        Text("Presets")
-                            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] }
+                    case .limbs:
+                        adjustment("Hand length", $handLength, 0.65...1.4)
+                        adjustment("Hand width", $handWidth, 0.65...1.4)
+                        adjustment("Foot size", $feetSize, 0.65...1.4)
+                        adjustment("Foot spacing", $footSpacing, 0.7...1.3)
                     }
-                    Section("Custom Colors") {
-                        Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 8) {
-                            GridRow {
-                                colorSwatches("Body", $body_, hexes: ["#FCA3B8", "#8EDDC0", "#A9D2FF", "#C9B3F5"])
-                                colorSwatches("Headpiece", $topColor, hexes: ["#73CC7A", "#FFD36E", "#FFFFFF", "#E86F6F"])
-                            }
-                            GridRow {
-                                colorSwatches("Eyes", $eyes, hexes: ["#332532", "#40357F", "#244C59", "#79442F"])
-                                colorSwatches("Cheeks", $cheekColor, hexes: ["#FF6B91", "#FF926D", "#E193DC", "#D7A68C"])
-                            }
-                        }
-                    }
-                    Picker("Headpiece", selection: $top) {
-                        ForEach(PetLook.tops.map(\.0), id: \.self) { Text(Self.topNames[$0] ?? $0).tag($0) }
-                    }
-                    Picker("Eye size", selection: $eyeStyle) {
-                        Text("Small").tag("small")
-                        Text("Medium").tag("round")
-                        Text("Big").tag("big")
-                    }
-                    .pickerStyle(.segmented)
-                    HStack(spacing: 14) {
-                        Toggle("Blush", isOn: $cheeks)
-                        Toggle("Belly", isOn: $belly)
-                        Toggle("Shine", isOn: $shine)
-                    }
-                    LabeledContent("Width") { Slider(value: $width, in: 0.8...1.25) }
-                    LabeledContent("Height") { Slider(value: $height, in: 0.8...1.25) }
-                    Slider(value: $handLength, in: 0.65...1.4) { Text("Hand size") }
-                    Slider(value: $feetSize, in: 0.65...1.4) { Text("Feet size") }
                 }
-                .formStyle(.columns)
+                .frame(maxWidth: .infinity, minHeight: 262, alignment: .top)
             }
             if let problem {
                 Text(problem).font(.callout).foregroundStyle(.red)
@@ -122,8 +112,77 @@ struct PetCustomizeSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 640)
+        .frame(width: 650)
         .onAppear(perform: load)
+    }
+
+    private func adjustment(_ label: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, center: Double = 1) -> some View {
+        HStack(spacing: 8) {
+            Text(label).frame(width: 98, alignment: .leading)
+            Slider(value: value, in: range, step: center == 0 ? 0.25 : 0.01) { Text(label) }.labelsHidden()
+            Text(center == 0 ? String(format: "%+.2f", value.wrappedValue) : "\(Int((value.wrappedValue * 100).rounded()))%")
+                .monospacedDigit().font(.caption).foregroundStyle(.secondary).frame(width: 40, alignment: .trailing)
+            Button { value.wrappedValue = center } label: { Image(systemName: "arrow.counterclockwise") }
+                .buttonStyle(.plain).disabled(abs(value.wrappedValue - center) < 0.001)
+                .help("Reset \(label.lowercased())").accessibilityLabel("Reset \(label.lowercased())")
+        }
+    }
+
+    private var headControls: some View {
+        let palette = look.palette
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 5), spacing: 10) {
+            ForEach(PetLook.tops.map(\.0), id: \.self) { kind in
+                Button { top = kind } label: {
+                    VStack(spacing: 4) {
+                        ZStack {
+                            if kind == "none" { Image(systemName: "nosign").foregroundStyle(.secondary) }
+                            else { PetTop(p: PetPose(), kind: kind, c: palette).offset(y: -5) }
+                        }.frame(height: 51)
+                        Text(Self.topNames[kind] ?? kind).font(.caption).lineLimit(1).minimumScaleFactor(0.75)
+                    }
+                    .frame(maxWidth: .infinity).padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(top == kind ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04)))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(top == kind ? Color.accentColor : .clear))
+                }
+                .buttonStyle(.plain).accessibilityAddTraits(top == kind ? .isSelected : [])
+            }
+        }
+    }
+
+    private var paletteControls: some View {
+        Form {
+            LabeledContent {
+                HStack(spacing: 5) {
+                    ForEach(Self.presets, id: \.0) { preset in
+                        Button { apply(preset) } label: {
+                            Circle().fill(Color(hex: preset.1) ?? .pink)
+                                .overlay(Circle().fill(Color(hex: preset.2) ?? .green).frame(width: 7, height: 7).offset(y: -6))
+                                .overlay(Circle().stroke(Color.primary.opacity(0.2), lineWidth: 0.5))
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .help(preset.0)
+                    }
+                }
+                .padding(.vertical, 4)
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] }
+            } label: {
+                Text("Presets")
+                    .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] }
+            }
+            Section("Custom Colors") {
+                Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 8) {
+                    GridRow {
+                        colorSwatches("Body", $body_, hexes: ["#FCA3B8", "#8EDDC0", "#A9D2FF", "#C9B3F5"])
+                        colorSwatches("Headpiece", $topColor, hexes: ["#73CC7A", "#FFD36E", "#FFFFFF", "#E86F6F"])
+                    }
+                    GridRow {
+                        colorSwatches("Eyes", $eyes, hexes: ["#332532", "#40357F", "#244C59", "#79442F"])
+                        colorSwatches("Cheeks", $cheekColor, hexes: ["#FF6B91", "#FF926D", "#E193DC", "#D7A68C"])
+                    }
+                }
+            }
+        }.formStyle(.columns)
     }
 
     private var hasName: Bool { !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -165,14 +224,25 @@ struct PetCustomizeSheet: View {
         l.top = top; l.eyes = eyeStyle; l.cheeks = cheeks
         l.handLength = CGFloat(handLength)
         l.feetSize = CGFloat(feetSize)
+        l.eyeSize = eyeSize; l.eyeSpacing = eyeSpacing; l.eyeHeight = eyeHeight
+        l.mouthWidth = mouthWidth; l.mouthHeight = mouthHeight
+        l.handWidth = handWidth; l.footSpacing = footSpacing
         return l
     }
 
     // The file it saves: the original's lines and author kept.
     private var file: PetFile {
-        Self.makeFile(base: PetLook.file(from), name: name, colors: colors, body: NSColor(body_), top: NSColor(topColor),
+        var result = Self.makeFile(base: original, name: name, colors: colors, body: NSColor(body_), top: NSColor(topColor),
                       eyes: NSColor(eyes), cheekColor: NSColor(cheekColor), width: width, height: height, belly: belly, shine: shine,
                       topKind: top, eyeStyle: eyeStyle, cheeks: cheeks, handLength: handLength, feetSize: feetSize)
+        result.body?.eyeSize = eyeSize
+        result.body?.eyeSpacing = eyeSpacing
+        result.body?.eyeHeight = eyeHeight
+        result.body?.mouthWidth = mouthWidth
+        result.body?.mouthHeight = mouthHeight
+        result.body?.handWidth = handWidth
+        result.body?.footSpacing = footSpacing
+        return result
     }
 
     static func makeFile(base: PetFile?, name: String, colors: [String: String], body: NSColor, top topColor: NSColor, eyes: NSColor,
@@ -208,7 +278,8 @@ struct PetCustomizeSheet: View {
     private func load() {
         guard !loaded else { return }
         loaded = true
-        let start = from.isEmpty ? PetLook.default : (PetLook.file(from).flatMap { try? JSONEncoder().encode($0) }.flatMap { PetLook.check($0).look } ?? .default)
+        original = from.isEmpty ? nil : PetLook.file(from)
+        let start = from.isEmpty ? PetLook.default : (original.flatMap { try? JSONEncoder().encode($0) }.flatMap { PetLook.check($0).look } ?? .default)
         reset(to: start)
         name = creating ? "New Pet" : from.isEmpty ? "My \(start.name)" : start.name
     }
@@ -219,7 +290,10 @@ struct PetCustomizeSheet: View {
         topColor = Color(hex: l.colors["top"] ?? "") ?? .green
         eyes = Color(hex: l.colors["eyes"] ?? "") ?? .black
         cheekColor = Color(hex: l.colors["cheeks"] ?? "") ?? .pink
-        top = l.top; eyeStyle = l.eyes; cheeks = l.cheeks; belly = l.belly; shine = l.shine
+        eyeSize = l.eyeSize; eyeHeight = l.eyeHeight; eyeSpacing = l.eyeSpacing
+        mouthWidth = l.mouthWidth; mouthHeight = l.mouthHeight
+        handWidth = l.handWidth; footSpacing = l.footSpacing
+        top = l.top; cheeks = l.cheeks; belly = l.belly; shine = l.shine
         width = Double(l.width); height = Double(l.height); handLength = Double(l.handLength); feetSize = Double(l.feetSize)
     }
 

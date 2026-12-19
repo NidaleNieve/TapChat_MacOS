@@ -1,7 +1,17 @@
 import Foundation
+import Observation
 
 enum Paths {
+    #if DEBUG
+    // The snapshot harness must never initialize the live chat store or
+    // clean up a running app's temporary attachments.
+    static let fixtureRoot: URL? = ProcessInfo.processInfo.environment["TAPCHAT_REVIEW"] == nil ? nil :
+        dir(FileManager.default.temporaryDirectory.appendingPathComponent("TapChat-review-\(UUID().uuidString)"))
+    #else
+    static let fixtureRoot: URL? = nil
+    #endif
     static let support: URL = {
+        if let fixtureRoot { return fixtureRoot }
         let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("TapChat", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -22,13 +32,13 @@ enum Paths {
             let fm = FileManager.default
             for name in (try? fm.contentsOfDirectory(atPath: work.path)) ?? [] where UUID(uuidString: name) != nil {
                 let url = work.appendingPathComponent(name)
-                if (try? fm.contentsOfDirectory(atPath: url.path))?.isEmpty == true { try? fm.removeItem(at: url) }
+                _ = rmdir(url.path)  // Atomic, and never removes files created during launch.
             }
         }
     }
 
     // Temporary chats' attachments; emptied at launch.
-    static let temporary = dir(FileManager.default.temporaryDirectory.appendingPathComponent("TapChat"))
+    static let temporary = dir((fixtureRoot ?? FileManager.default.temporaryDirectory).appendingPathComponent("TapChat"))
 
     private static func dir(_ url: URL) -> URL {
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -160,8 +170,11 @@ enum Settings {
         get { d.object(forKey: "memory") as? Bool ?? false }
         set { d.set(newValue, forKey: "memory") }
     }
-    // File editing: the models may change files and run commands, each after
-    // the user allows it. Off unless turned on in Settings.
+    static var autoMemory: Bool {
+        get { d.object(forKey: "autoMemory") as? Bool ?? memory }
+        set { d.set(newValue, forKey: "autoMemory") }
+    }
+    // Persistent editing is separate from the current chat's temporary grant.
     static var fileEditing: Bool {
         get { d.object(forKey: "fileEditing") as? Bool ?? false }
         set { d.set(newValue, forKey: "fileEditing") }
@@ -260,41 +273,77 @@ enum Settings {
 
 // Saved chats: one folder each, plus an index for the history list.
 final class ChatStore {
-    static let shared = ChatStore()
-    private let indexURL = Paths.support.appendingPathComponent("index.json")
+    static let shared = ChatStore(root: Paths.support, temporaryURL: Paths.temporary)
+    let chatsURL: URL
+    private let indexURL: URL
     private(set) var index: [ChatSummary] = []
 
-    private init() {
-        if let data = try? Data(contentsOf: indexURL),
-           let list = try? JSONDecoder().decode([ChatSummary].self, from: data) {
-            index = list
+    // Tests pass a private root. Only the live store cleans up temporary
+    // attachments, and only folders with a chat identifier.
+    init(root: URL, temporaryURL: URL? = nil) {
+        chatsURL = root.appendingPathComponent("chats", isDirectory: true)
+        indexURL = root.appendingPathComponent("index.json")
+        try? FileManager.default.createDirectory(at: chatsURL, withIntermediateDirectories: true)
+        rebuildIndex()
+        if let temporaryURL {
+            let fm = FileManager.default
+            for name in (try? fm.contentsOfDirectory(atPath: temporaryURL.path)) ?? [] where UUID(uuidString: name) != nil {
+                try? fm.removeItem(at: temporaryURL.appendingPathComponent(name))
+            }
         }
-        cleanUp()
-        relist()
     }
 
-    // Chats on disk that History doesn't list: TapChat stopped between
-    // saving a chat and saving the list (a crash, a forced quit, the Mac
-    // losing power), or the list itself was lost. Listed again, so they
-    // don't stay saved but out of sight for good. Only those are read.
-    private func relist() {
-        let listed = Set(index.map(\.id))
-        var found: [ChatSummary] = []
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: Paths.chats.path)) ?? [] {
-            guard let id = UUID(uuidString: name), !listed.contains(id), id != Settings.newChatId,
-                  let data = try? Data(contentsOf: Paths.chats.appendingPathComponent(name).appendingPathComponent("chat.json")),
-                  let chat = try? JSONDecoder().decode(Chat.self, from: data), chat.id == id, !chat.messages.isEmpty else { continue }
-            found.append(ChatSummary(id: chat.id, title: chat.title, updatedAt: chat.updatedAt, parentId: chat.parentId))
+    // chat.json is authoritative. A crash can leave the index missing,
+    // duplicated or older than a successful rename. Decode only unlisted
+    // or newer files, preserving unreadable entries for later recovery.
+    private func rebuildIndex() {
+        let fm = FileManager.default
+        let data = try? Data(contentsOf: indexURL)
+        let stored = data.flatMap { try? JSONDecoder().decode([ChatSummary].self, from: $0) }
+        let indexDate = (try? indexURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+        let listed = Dictionary((stored ?? []).map { ($0.id, $0) }, uniquingKeysWith: {
+            $0.updatedAt >= $1.updatedAt ? $0 : $1
+        })
+        guard let names = try? fm.contentsOfDirectory(atPath: chatsURL.path) else {
+            index = listed.values.sorted { $0.updatedAt > $1.updatedAt }
+            return
         }
-        guard !found.isEmpty else { return }
-        index += found
-        index.sort { $0.updatedAt > $1.updatedAt }
-        writeIndex()
+        var rebuilt = [UUID: ChatSummary]()
+        for name in names {
+            guard let id = UUID(uuidString: name), rebuilt[id] == nil else { continue }
+            // One metadata lookup per chat. Foundation URL resource queries
+            // create many temporary objects before the app can show its menu.
+            let folder = chatsURL.path + "/" + name
+            let path = folder + "/chat.json"
+            var info = stat()
+            guard lstat(path, &info) == 0 else {
+                if errno == ENOENT {
+                    // Only remove empty folders. Attachments can belong to a draft.
+                    _ = rmdir(folder)
+                } else {
+                    rebuilt[id] = listed[id]
+                }
+                continue
+            }
+            rebuilt[id] = listed[id]
+            guard info.st_mode & S_IFMT == S_IFREG else { continue }
+            let modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec)
+                                + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000)
+            guard listed[id] == nil || modified > indexDate,
+                  let bytes = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                  let chat = try? JSONDecoder().decode(Chat.self, from: bytes),
+                  chat.id == id, !chat.messages.isEmpty else { continue }
+            rebuilt[id] = ChatSummary(id: id, title: chat.title, updatedAt: chat.updatedAt, parentId: chat.parentId)
+        }
+        // Keep the order of equal timestamps stable across restarts.
+        let orderedIDs = (stored ?? []).map(\.id) + Array(rebuilt.keys)
+        index = orderedIDs.compactMap { rebuilt.removeValue(forKey: $0) }.sorted { $0.updatedAt > $1.updatedAt }
+        if index != stored, data != nil || !index.isEmpty { writeIndex() }
     }
 
     // Its file is there (whether or not it can be read).
     func exists(_ id: UUID) -> Bool {
-        FileManager.default.fileExists(atPath: Paths.chats.appendingPathComponent(id.uuidString).appendingPathComponent("chat.json").path)
+        FileManager.default.fileExists(atPath: chatsURL.appendingPathComponent(id.uuidString).appendingPathComponent("chat.json").path)
     }
 
     // The last few chats opened or saved, decoded: going back to one skips
@@ -311,25 +360,28 @@ final class ChatStore {
     // chats actually being opened.
     func load(_ id: UUID, keep: Bool = true) -> Chat? {
         if let hit = recent.first(where: { $0.id == id }) { return hit.chat }
-        let url = Paths.chats.appendingPathComponent(id.uuidString).appendingPathComponent("chat.json")
-        guard let data = try? Data(contentsOf: url), let chat = try? JSONDecoder().decode(Chat.self, from: data) else { return nil }
+        if let pending = pendingWrites[id] { return pending.chat }
+        let url = chatsURL.appendingPathComponent(id.uuidString).appendingPathComponent("chat.json")
+        guard let data = try? Data(contentsOf: url), let chat = try? JSONDecoder().decode(Chat.self, from: data), chat.id == id else { return nil }
         if keep { remember(chat) }
         return chat
     }
 
+    // Keep the latest snapshot available even when several fast saves evict
+    // a chat from the four-entry cache before the writer reaches it.
+    private var pendingWrites: [UUID: (token: UUID, chat: Chat)] = [:]
+
     func save(_ chat: Chat) {
         guard !chat.isTemporary, !chat.messages.isEmpty else { return }
-        let url = Paths.folder(for: chat).appendingPathComponent("chat.json")
-        // Encoded and written off the main thread, in order (a long chat took
-        // milliseconds, right when an answer starts or ends).
-        writer.async { [weak self] in
-            do { try JSONEncoder().encode(chat).write(to: url, options: .atomic) } catch { self?.failed(error) }
-        }
+        let id = chat.id, token = UUID()
+        pendingWrites[id] = (token, chat)
+        writer.async { self.persist(chat, token: token) }
         remember(chat)
-        contents[chat.id] = nil
+        historySearch.invalidate(chat.id)
         index.removeAll { $0.id == chat.id }
-        index.append(ChatSummary(id: chat.id, title: chat.title, updatedAt: chat.updatedAt, parentId: chat.parentId))
-        index.sort { $0.updatedAt > $1.updatedAt }
+        let updated = ChatSummary(id: chat.id, title: chat.title, updatedAt: chat.updatedAt, parentId: chat.parentId)
+        let position = index.firstIndex { $0.updatedAt <= updated.updatedAt } ?? index.endIndex
+        index.insert(updated, at: position)
         writeIndex()
     }
 
@@ -341,59 +393,109 @@ final class ChatStore {
         var terms: [String] = []
         var id: UUID { summary.id }
     }
-    // Each chat's text, as written and folded for matching (folding all of
-    // it again on every keystroke of a search was the slow part).
-    private var contents: [UUID: (raw: String, folded: String)] = [:]
+    let historySearch = HistorySearch()
 
-    func search(_ query: String) -> [Hit] {
-        let fold = { (s: String) in s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
-        var terms: [String] = []
-        for (i, part) in query.components(separatedBy: "\"").enumerated() {
-            if i % 2 == 1 { if !part.isEmpty { terms.append(fold(part)) } }
-            else { terms += part.split(whereSeparator: \.isWhitespace).map { fold(String($0)) } }
-        }
-        guard !terms.isEmpty else { return index.map { Hit(summary: $0) } }
-        var titleHits: [Hit] = [], bodyHits: [Hit] = []
-        for s in index {
-            let title = fold(s.title)
-            if contents[s.id] == nil {
-                let raw = load(s.id, keep: false).map { $0.messages.map(\.text).joined(separator: "\n") } ?? ""
-                contents[s.id] = (raw, fold(raw))
-            }
-            let (raw, body) = contents[s.id] ?? ("", "")
-            guard terms.allSatisfy({ title.contains($0) || body.contains($0) }) else { continue }
-            // The passage that matched, even when the title matched too.
-            let inBody = terms.first { !title.contains($0) && body.contains($0) } ?? terms.first { body.contains($0) }
-            let hit = Hit(summary: s, snippet: inBody.flatMap { snippet(raw, folded: body, term: $0) }, terms: terms)
-            if terms.allSatisfy({ title.contains($0) }) { titleHits.append(hit) } else { bodyHits.append(hit) }
-        }
-        return titleHits + bodyHits
+    func releaseSearchCache() {
+        historySearch.clear()
+        // The visible chat is owned by ChatModel. Pending saves have their
+        // own snapshots, so closed, recently visited chats can be evicted.
+        recent.removeAll()
     }
 
-    private func snippet(_ raw: String, folded: String, term: String) -> String? {
-        guard let r = folded.range(of: term), raw.count == folded.count else { return nil }
-        let at = folded.distance(from: folded.startIndex, to: r.lowerBound)
-        let start = raw.index(raw.startIndex, offsetBy: max(0, at - 30))
-        let end = raw.index(raw.startIndex, offsetBy: min(raw.count, at + term.count + 50))
+    func searchSnapshot() -> HistorySearch.Scan {
+        var live = pendingWrites.mapValues(\.chat)
+        for item in recent where live[item.id] == nil { live[item.id] = item.chat }
+        return historySearch.snapshot(index: index, directory: chatsURL, live: live)
+    }
+
+    // Debug hooks and tests only. HistoryList uses a cancellable scan.
+    func search(_ query: String) -> [Hit] {
+        (try? searchSnapshot().results(query)) ?? []
+    }
+
+    static func snippet(_ raw: String, term: String) -> String? {
+        // Folding can expand one character into several (ß → ss), so the
+        // folded offset isn't necessarily an index into the source.
+        guard let range = raw.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) else { return nil }
+        let start = raw.index(range.lowerBound, offsetBy: -30, limitedBy: raw.startIndex) ?? raw.startIndex
+        let end = raw.index(range.upperBound, offsetBy: 50, limitedBy: raw.endIndex) ?? raw.endIndex
         let s = raw[start..<end].replacingOccurrences(of: "\n", with: " ")
         return (start > raw.startIndex ? "…" : "") + s + (end < raw.endIndex ? "…" : "")
     }
 
-    func delete(_ id: UUID) {
-        contents[id] = nil
+    @discardableResult
+    func delete(_ id: UUID) -> Bool {
+        // Never let a queued write or a later retry restore a deleted chat.
+        let folder = chatsURL.appendingPathComponent(id.uuidString)
+        do {
+            try writer.sync {
+                do { try FileManager.default.removeItem(at: folder) }
+                catch let error as CocoaError where error.code == .fileNoSuchFile { }
+                failedWrites[id] = nil
+            }
+        } catch {
+            // Keep the row and draft when deletion fails.
+            return false
+        }
+        forget(id)
+        return true
+    }
+
+    // Pruning a missing transcript must never delete its attachments.
+    func forget(_ id: UUID) {
+        historySearch.invalidate(id)
+        pendingWrites[id] = nil
         recent.removeAll { $0.id == id }
-        try? FileManager.default.removeItem(at: Paths.chats.appendingPathComponent(id.uuidString))
         index.removeAll { $0.id == id }
         writeIndex()
     }
 
     private let writer = DispatchQueue(label: "TapChat.store", qos: .utility)
+    // Accessed on writer only. Retain just the newest failed snapshot per
+    // chat. New writes supersede old failures, including pending retries.
+    private var failedWrites: [UUID: (token: UUID, chat: Chat)] = [:]
+    private var deferredIndex: [ChatSummary]?
+
+    private func persist(_ chat: Chat, token: UUID) {
+        let id = chat.id
+        let folder = chatsURL.appendingPathComponent(id.uuidString)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try JSONEncoder().encode(chat).write(to: folder.appendingPathComponent("chat.json"), options: .atomic)
+            failedWrites[id] = nil
+            DispatchQueue.main.async { [weak self] in
+                if self?.pendingWrites[id]?.token == token { self?.pendingWrites[id] = nil }
+            }
+        } catch {
+            failedWrites[id] = (token, chat)
+            failed(error)
+        }
+    }
 
     private func writeIndex() {
-        let index = index, url = indexURL
-        writer.async { [weak self] in
-            do { try JSONEncoder().encode(index).write(to: url, options: .atomic) } catch { self?.failed(error) }
+        let snapshot = index
+        writer.async {
+            self.deferredIndex = snapshot
+            self.commitIndex()
         }
+    }
+
+    private func commitIndex() {
+        // Never publish metadata newer than the transcripts on disk.
+        guard failedWrites.isEmpty, let snapshot = deferredIndex else { return }
+        do {
+            try JSONEncoder().encode(snapshot).write(to: indexURL, options: .atomic)
+            deferredIndex = nil
+        } catch { failed(error) }
+    }
+
+    private func retryFailures() {
+        for pending in failedWrites.values { persist(pending.chat, token: pending.token) }
+        commitIndex()
+    }
+
+    func retryFailedWrites() {
+        writer.async { self.retryFailures() }
     }
 
     // A save that failed (the disk full, say): said once a minute at most,
@@ -401,8 +503,9 @@ final class ChatStore {
     var onSaveFailure: ((String) -> Void)?
     private var lastFailure: Date = .distantPast
     private func failed(_ error: Error) {
-        log("save failed: \(error)")
         DispatchQueue.main.async { [self] in
+            guard onSaveFailure != nil else { return }
+            log("save failed: \(error)")
             guard Date().timeIntervalSince(lastFailure) > 60 else { return }
             lastFailure = Date()
             onSaveFailure?(error.localizedDescription)
@@ -410,36 +513,102 @@ final class ChatStore {
     }
 
     // Waits for writes still in progress (before quitting).
-    func flush() { writer.sync {} }
-
-    // Folders of chats never sent (attachments added, then left), entries
-    // whose folder is gone, and last session's temporary chats.
-    private func cleanUp() {
-        let fm = FileManager.default
-        // Saved chats, and the new chat's draft attachments.
-        let known = Set(index.map(\.id.uuidString) + [Settings.newChatId.uuidString])
-        for name in (try? fm.contentsOfDirectory(atPath: Paths.chats.path)) ?? [] where !known.contains(name) {
-            let folder = Paths.chats.appendingPathComponent(name)
-            if !fm.fileExists(atPath: folder.appendingPathComponent("chat.json").path) {
-                try? fm.removeItem(at: folder)
-            }
-        }
-        let before = index.count
-        index.removeAll { !fm.fileExists(atPath: Paths.chats.appendingPathComponent($0.id.uuidString).appendingPathComponent("chat.json").path) }
-        if index.count != before { writeIndex() }
-        for name in (try? fm.contentsOfDirectory(atPath: Paths.temporary.path)) ?? [] {
-            try? fm.removeItem(at: Paths.temporary.appendingPathComponent(name))
+    @discardableResult
+    func flush() -> Bool {
+        writer.sync {
+            retryFailures()
+            return failedWrites.isEmpty && deferredIndex == nil
         }
     }
 }
 
-// The models each CLI offers, refreshed at most daily.
+// Shared by main and side chats. Never infer account access from a cached model.
+@Observable final class ProviderAccess {
+    static let shared = ProviderAccess()
+    private(set) var ready: Set<Provider>?
+    private var checked = Date.distantPast
+    private var checking = false
+    private var callbacks: [(Set<Provider>) -> Void] = []
+    private var rejected = Set<Provider>()
+    private var recheckRequested = false
+    func simulate(_ providers: Set<Provider>) {
+        guard CommandLine.arguments.contains("--debug-hooks") else { return }
+        ready = providers
+        checked = Date()
+    }
+    func invalidate(_ p: Provider) {
+        rejected.insert(p)
+        ready?.remove(p)
+    }
+    func usable(_ p: Provider) -> Bool {
+        ready?.contains(p) == true && -checked.timeIntervalSinceNow < 300
+    }
+    func check(force: Bool, done: @escaping (Set<Provider>) -> Void) {
+        if !force, let ready, -checked.timeIntervalSinceNow < 180 { done(ready); return }
+        callbacks.append(done)
+        if checking {
+            // A completed sign-in can race a check started before the browser opened.
+            if force { recheckRequested = true }
+            return
+        }
+        if force { rejected.removeAll() }
+        probe()
+    }
+
+    private func probe() {
+        checking = true
+        let group = DispatchGroup()
+        var found = Set<Provider>()
+        for provider in [Provider.claude, .codex] {
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let available = SetupModel.check(provider) == .ready
+                DispatchQueue.main.async {
+                    if available { found.insert(provider) }
+                    group.leave()
+                }
+            }
+        }
+        group.notify(queue: .main) {
+            if self.recheckRequested {
+                self.recheckRequested = false
+                self.rejected.removeAll()
+                self.probe()
+                return
+            }
+            self.checked = Date()
+            self.checking = false
+            let active = found.subtracting(self.rejected)
+            self.ready = active
+            let replies = self.callbacks
+            self.callbacks = []
+            for reply in replies { reply(active) }
+        }
+    }
+}
+
+// A success on one account must not suppress retries on another. A
+// backwards clock adjustment should not pin a stale catalog indefinitely.
+struct CatalogFreshness {
+    var success: [Provider: Date] = [:]
+    private var attempts: [Provider: Date] = [:]
+
+    mutating func begin(_ provider: Provider, force: Bool, now: Date = Date()) -> Bool {
+        if !force {
+            if let date = success[provider], (0..<21600).contains(now.timeIntervalSince(date)) { return false }
+            if let date = attempts[provider], (0..<120).contains(now.timeIntervalSince(date)) { return false }
+        }
+        attempts[provider] = now
+        return true
+    }
+}
+
+@Observable
 final class ModelCatalog {
     static let shared = ModelCatalog()
     private let url = Paths.support.appendingPathComponent("models.json")
     private(set) var models: [ModelOption]
-    private var fetchedAt: Date = .distantPast
-    var onChange: (() -> Void)?
+    @ObservationIgnored private var freshness = CatalogFreshness()
 
     static let fallback: [ModelOption] = [
         ModelOption(value: "haiku", title: "Haiku", efforts: claudeEfforts),
@@ -452,13 +621,26 @@ final class ModelCatalog {
     // turned on, say); nil when it can be used.
     private(set) var claudeFastOff: String?
 
-    // Version 2: models know their fast speed (lists saved before get fetched again).
-    private struct Saved: Codable { var fetchedAt: Date; var models: [ModelOption]; var version: Int?; var claudeFastOff: String? }
+    // Accept older caches for display, then verify each provider on first use.
+    private struct Saved: Codable {
+        var fetchedAt: Date
+        var models: [ModelOption]
+        var version: Int?
+        var claudeFastOff: String?
+        var successes: [Provider: Date]?
+    }
+
+    private func saveCatalog() {
+        let snapshot = Saved(fetchedAt: freshness.success.values.min() ?? .distantPast,
+                             models: models, version: 3, claudeFastOff: claudeFastOff,
+                             successes: freshness.success)
+        if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: url, options: .atomic) }
+    }
 
     private init() {
         if let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode(Saved.self, from: data) {
             models = saved.models
-            fetchedAt = saved.version == 2 ? saved.fetchedAt : .distantPast
+            if saved.version == 3 { freshness.success = saved.successes ?? [:] }
             claudeFastOff = saved.claudeFastOff
         } else {
             models = Self.fallback
@@ -470,10 +652,7 @@ final class ModelCatalog {
     func claudeFastUnavailable(_ why: String) {
         guard claudeFastOff != why else { return }
         claudeFastOff = why
-        if let data = try? JSONEncoder().encode(Saved(fetchedAt: fetchedAt, models: models, version: 2, claudeFastOff: why)) {
-            try? data.write(to: url, options: .atomic)
-        }
-        onChange?()
+        saveCatalog()
     }
 
     // With the provider when the title alone doesn't say it ("Codex (default model)").
@@ -489,32 +668,47 @@ final class ModelCatalog {
         return option(value)?.name ?? (value.hasPrefix(codexPrefix) ? String(value.dropFirst(codexPrefix.count)).replacingOccurrences(of: "-", with: " ") : value.capitalized)
     }
 
-    func refreshIfStale() {
-        guard Date().timeIntervalSince(fetchedAt) > 24 * 3600 else { return }
-        refresh()
+    @ObservationIgnored private var waiting: [Provider: [(Bool) -> Void]] = [:]
+
+    func refreshIfStale(_ connected: Set<Provider>) {
+        for p in connected { fetch(p, force: false) { _ in } }
     }
 
     func refresh(completion: (([Provider]) -> Void)? = nil) {
-        var claude: [ModelOption]?
-        var codex: [ModelOption]?
+        var refreshed = Set<Provider>()
         let group = DispatchGroup()
-        group.enter()
-        fetchClaudeModels { claude = $0; group.leave() }
-        group.enter()
-        fetchCodexModels { codex = $0; group.leave() }
-        group.notify(queue: .main) { [self] in
-            let refreshed: [Provider] = [claude == nil ? nil : .claude, codex == nil ? nil : .codex].compactMap { $0 }
-            defer { completion?(refreshed) }
-            guard !refreshed.isEmpty else { return }
-            let keepClaude = models.filter { $0.provider == .claude }
-            let keepCodex = models.filter { $0.provider == .codex }
-            models = (claude ?? keepClaude) + (codex ?? keepCodex)
-            fetchedAt = Date()
-            if let data = try? JSONEncoder().encode(Saved(fetchedAt: fetchedAt, models: models, version: 2, claudeFastOff: claudeFastOff)) {
-                try? data.write(to: url, options: .atomic)
+        for p in [Provider.claude, .codex] {
+            group.enter()
+            fetch(p, force: true) { success in
+                if success { refreshed.insert(p) }
+                group.leave()
             }
-            onChange?()
         }
+        if let completion {
+            group.notify(queue: .main) { completion([Provider.claude, .codex].filter(refreshed.contains)) }
+        }
+    }
+
+    private func fetch(_ provider: Provider, force: Bool, done: @escaping (Bool) -> Void) {
+        if waiting[provider] != nil {
+            waiting[provider]?.append(done)
+            return
+        }
+        guard freshness.begin(provider, force: force) else { done(false); return }
+        waiting[provider] = [done]
+        let finish: ([ModelOption]?) -> Void = { [self] options in
+            if let options {
+                let other = models.filter { $0.provider != provider }
+                let merged = provider == .claude ? options + other : other + options
+                if models != merged { models = merged }
+                freshness.success[provider] = Date()
+                saveCatalog()
+            }
+            let callbacks = waiting.removeValue(forKey: provider) ?? []
+            callbacks.forEach { $0(options != nil) }
+        }
+        if provider == .claude { fetchClaudeModels(finish) }
+        else { fetchCodexModels(finish) }
     }
 
     // The model list Claude Code returns to `initialize`, as in the Agent SDK.
@@ -541,9 +735,7 @@ final class ModelCatalog {
             // too). On: offered again (extra usage turned on since, say).
             let state = response?["fast_mode_state"] as? String
             let reason = response?["fast_mode_disabled_reason"] as? String
-            DispatchQueue.main.async {
-                if state == "on" { self.claudeFastOff = nil } else if let reason { self.claudeFastOff = reason }
-            }
+            if state == "on" { self.claudeFastOff = nil } else if let reason { self.claudeFastOff = reason }
             var seen = Set<String>()
             let models: [ModelOption] = list.compactMap { m in
                 guard let value = m["value"] as? String, value != "default" else { return nil }
@@ -587,8 +779,10 @@ final class ModelCatalog {
                 p.waitUntilExit()
                 timeout.cancel()
                 let list = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["models"] as? [[String: Any]] ?? []
+                var seen = Set<String>()
                 models = list.compactMap { m in
-                    guard let slug = m["slug"] as? String, m["visibility"] as? String == "list" else { return nil }
+                    guard let slug = m["slug"] as? String, !slug.isEmpty, m["visibility"] as? String == "list",
+                          seen.insert(slug).inserted else { return nil }
                     let efforts = (m["supported_reasoning_levels"] as? [[String: Any]] ?? []).compactMap { $0["effort"] as? String }
                     let fast = (m["service_tiers"] as? [[String: Any]] ?? []).first { ($0["name"] as? String)?.lowercased() == "fast" }?["id"] as? String
                     return ModelOption(value: codexPrefix + slug, title: (m["display_name"] as? String) ?? slug,

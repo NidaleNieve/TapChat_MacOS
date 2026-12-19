@@ -261,7 +261,7 @@ enum DebugHooks {
             case "onboarding-tried": delegate.onboarding?.shortcutUsed()
             case "snap-onboarding": if let w = delegate.onboarding?.window { snapshot(w, to: arg) }
             case "snap-confetti": if let w = ConfettiWindow.current { snapshot(w, to: arg) }
-            case "connected": model.connected = Set(arg.split(separator: ",").compactMap { Provider(rawValue: String($0)) })
+            case "connected": ProviderAccess.shared.simulate(Set(arg.split(separator: ",").compactMap { Provider(rawValue: String($0)) }))
             case "settings": delegate.showSettings()
             case "snap-settings": if let w = delegate.settingsWindow { snapshot(w, to: arg) }
             case "settings-scroll":

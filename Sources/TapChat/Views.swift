@@ -4,6 +4,20 @@ import UniformTypeIdentifiers
 
 let windowRadius: CGFloat = 24
 
+private struct ChatGlassBackground: View {
+    let shape: RoundedRectangle
+
+    var body: some View {
+        shape.fill(ChatStyle.shared.backgroundFill)
+            .glassEffect(.regular, in: shape)
+            .background(shape.fill(Color.black.opacity(0.001)).shadow(color: .black.opacity(0.28), radius: 16, y: 7))
+    }
+}
+
+private extension EnvironmentValues {
+    @Entry var chatImagesActive = true
+}
+
 struct RootView: View {
     @Bindable var model: ChatModel
     var onResize: (ResizeEdge, ResizePhase) -> Void
@@ -25,6 +39,7 @@ struct RootView: View {
             Color.white.opacity(model.dropZone ? 0.001 : 0)
             glass
         }
+        .environment(\.chatImagesActive, model.shown)
         .frame(height: model.canvasHeight, alignment: .bottom)
         .padding(shadowMargin)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
@@ -40,6 +55,15 @@ struct RootView: View {
         .onDrop(of: [.fileURL, .image], isTargeted: $targeted) { providers in
             drop(providers)
             return true
+        }
+        .overlayPreferenceValue(SideContextHintKey.self) { hint in
+            if let hint {
+                GeometryReader { geometry in
+                    hint.bubble(in: geometry, glassTop: geometry.size.height - shadowMargin - visibleHeight)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
         }
         // Text selected in a message: a small Reply · Highlight bar above it;
         // Reply turns it into a box for the note.
@@ -119,9 +143,7 @@ struct RootView: View {
             ZStack {
                 // A tint under the content makes the glass a little more opaque
                 // (or a chosen background's color; nearly solid with more contrast).
-                shape.fill(ChatStyle.shared.backgroundFill)
-                    .glassEffect(.regular, in: shape)
-                    .background(shape.fill(Color.black.opacity(0.001)).shadow(color: .black.opacity(0.28), radius: 16, y: 7))
+                ChatGlassBackground(shape: shape)
                     .allowsHitTesting(false)
                 // Dragging any empty part of the glass moves the window.
                 MoveArea()
@@ -188,24 +210,76 @@ struct RootView: View {
     private func drop(_ providers: [NSItemProvider]) {
         // Into the edit box when exactly one is open; otherwise the composer.
         let toEdit = model.edits.count == 1 ? model.edits.keys.first : nil
-        for p in providers {
+        let target = DropDestination(chat: model.chat.id, editing: toEdit)
+        // A provider may finish after a chat switch or after an edit closes.
+        // Commit the whole drop once, in the order Finder supplied it.
+        let batch = OrderedDrop(count: providers.count) { [weak model] values in
+            guard let model, target.matches(chat: model.chat.id, edits: model.edits) else { return }
+            let folder = Paths.folder(for: model.chat)
+            var added = [Attachment]()
+            var files = [URL]()
+            func flushFiles() {
+                guard !files.isEmpty else { return }
+                added += Attachments.importFiles(files, into: folder)
+                files.removeAll(keepingCapacity: true)
+            }
+            for value in values {
+                switch value {
+                case .file(let url): files.append(url)
+                case .image(let image):
+                    flushFiles()
+                    if let item = Attachments.importImage(image, name: "Dropped Image", into: folder) { added.append(item) }
+                case .failed: break
+                }
+            }
+            flushFiles()
+            if !added.isEmpty { model.attach(added, toEdit: toEdit) }
+            if added.count < values.count {
+                model.flash("Couldn’t attach \(values.count - added.count) of \(values.count) items.", warning: true)
+            }
+        }
+        for (i, p) in providers.enumerated() {
             if p.canLoadObject(ofClass: URL.self) {
                 _ = p.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url else { return }
-                    DispatchQueue.main.async { model.attach(urls: [url], toEdit: toEdit) }
+                    DispatchQueue.main.async { batch.receive(url.map(OrderedDrop.Item.file) ?? .failed, at: i) }
                 }
             } else if p.canLoadObject(ofClass: NSImage.self) {
                 _ = p.loadObject(ofClass: NSImage.self) { image, _ in
-                    guard let image = image as? NSImage else { return }
-                    DispatchQueue.main.async {
-                        if let a = Attachments.importImage(image, name: "Dropped Image", into: Paths.folder(for: model.chat)) {
-                            model.attach([a], toEdit: toEdit)
-                        }
-                    }
+                    DispatchQueue.main.async { batch.receive((image as? NSImage).map(OrderedDrop.Item.image) ?? .failed, at: i) }
                 }
-            }
+            } else { batch.receive(.failed, at: i) }
         }
         model.onDropped?()
+    }
+}
+
+struct DropDestination {
+    let chat: UUID
+    let editing: UUID?
+    func matches(chat id: UUID, edits: [UUID: MessageEdit]) -> Bool {
+        chat == id && (editing.map { edits[$0] != nil } ?? true)
+    }
+}
+
+@MainActor final class OrderedDrop {
+    enum Item { case file(URL), image(NSImage), failed }
+    private var items: [Item?]
+    private var remaining: Int
+    private let commit: ([Item]) -> Void
+    init(count: Int, commit: @escaping ([Item]) -> Void) {
+        self.commit = commit
+        items = Array(repeating: nil, count: count)
+        remaining = count
+    }
+    func receive(_ item: Item, at i: Int) {
+        guard items.indices.contains(i), items[i] == nil else { return }
+        items[i] = item
+        remaining -= 1
+        if remaining == 0 {
+            let ready = items.compactMap { $0 }
+            items.removeAll()
+            commit(ready)
+        }
     }
 }
 
@@ -284,8 +358,8 @@ struct ReplyBox: View {
 // A quote on one line, its formulas typeset.
 func quoteText(_ quote: String, size: CGFloat) -> Text {
     mathSegments(quote.replacingOccurrences(of: "\n", with: " ")).reduce(Text("")) { text, part in
-        guard part.isMath, let m = mathImage(part.text, size: size) else { return text + Text(part.text) }
-        return text + Text(Image(nsImage: m.image)).baselineOffset(-m.descent)
+        guard part.isMath, let m = mathImage(part.text, size: size) else { return Text("\(text)\(Text(part.text))") }
+        return Text("\(text)\(Text(Image(nsImage: m.image)).baselineOffset(-m.descent))")
     }
 }
 
@@ -457,12 +531,10 @@ struct Header: View {
                 .allowsHitTesting(false)
             }
             Spacer(minLength: 8)
-            if !model.isSide, !model.showingHistory, !model.chat.messages.allSatisfy({ ($0.highlights ?? []).isEmpty }) {
+            if !model.isSide, !model.showingHistory, model.chat.messages.contains(where: {
+                $0.highlights?.isEmpty == false || $0.answerHighlights?.isEmpty == false
+            }) {
                 HighlightsButton(model: model)
-            }
-            if model.isSide {
-                // Whether this side chat knows the main chat (sent along, not shown).
-                SideContextButton(model: model)
             }
             if !model.isSide {
                 // A little smaller than New Chat's: a whole rectangle looks bigger
@@ -522,7 +594,7 @@ struct HighlightsList: View {
                         .onHover { hovered = $0 ? i : (hovered == i ? nil : hovered) }
                         .onTapGesture {
                             close()
-                            model.goToHighlight(item.id, item.quote)
+                            model.goToHighlight(item.id, item.quote, answer: item.answer)
                         }
                     }
                 }
@@ -682,28 +754,81 @@ struct IconButton: View {
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
         .help(help)
+        .accessibilityLabel(Text(help))
         .onHover { hovering = $0 }
     }
 }
 
-// A side chat's "knows the main chat" switch, in words: a small pill like
-// Send Now's, saying what it does; a click flips it.
+private struct SideContextHint {
+    let bounds: Anchor<CGRect>
+    let text: String
+
+    func bubble(in geometry: GeometryProxy, glassTop: CGFloat) -> some View {
+        let button = geometry[bounds]
+        let inset = shadowMargin + 8
+        let width = min(215, max(1, geometry.size.width - 2 * inset))
+        let x = min(max(button.midX, inset + width / 2), geometry.size.width - inset - width / 2)
+        let bottom = max(0, (glassTop >= 56 ? glassTop : button.minY) - 8)
+        let shape = RoundedRectangle(cornerRadius: 12)
+
+        return Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(Color(nsColor: ChatStyle.answerText))
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(10)
+            .frame(width: width, alignment: .leading)
+            .background { ChatGlassBackground(shape: shape) }
+            .overlay { shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.6) }
+            .frame(height: bottom, alignment: .bottom)
+            .position(x: x, y: bottom / 2)
+    }
+}
+
+private struct SideContextHintKey: PreferenceKey {
+    static let defaultValue: SideContextHint? = nil
+
+    static func reduce(value: inout SideContextHint?, nextValue: () -> SideContextHint?) {
+        if let hint = nextValue() { value = hint }
+    }
+}
+
 struct SideContextButton: View {
     let model: ChatModel
     @State private var hovering = false
+    @State private var showingHint = false
 
     var body: some View {
+        let included = model.knowsMain
+        let hint = included
+            ? "Main chat included as context."
+            : "Include the main chat as context for this side chat."
         Button { model.knowsMain.toggle() } label: {
-            Text(model.knowsMain ? "Sees main chat" : "Doesn't see main chat")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(Capsule().fill(Color.primary.opacity(hovering ? 0.12 : 0.07)))
-                .contentShape(Capsule())
+            Image(systemName: included ? "link" : "link.badge.plus")
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(Color.primary.opacity(hovering ? 0.08 : 0)))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .help(model.knowsMain ? "Questions here are answered with the main chat in mind. It isn't shown here, and nothing you ask goes into it. Click to stop." : "Questions here are answered without the main chat. Click to include it.")
-        .onHover { hovering = $0 }
+        .foregroundStyle(included ? Color.accentColor : .secondary)
+        .accessibilityLabel("Include main chat")
+        .accessibilityValue(included ? "On" : "Off")
+        .accessibilityHint(hint)
+        .onHover { updateHover($0) }
+        .task(id: hovering) {
+            guard hovering else { return }
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            showingHint = true
+        }
+        .anchorPreference(key: SideContextHintKey.self, value: .bounds) { bounds in
+            showingHint ? SideContextHint(bounds: bounds, text: hint) : nil
+        }
+    }
+
+    private func updateHover(_ inside: Bool) {
+        hovering = inside
+        if !inside { showingHint = false }
     }
 }
 
@@ -734,6 +859,7 @@ struct FeedbackButton: View {
         }
         .buttonStyle(.plain)
         .help(help)
+        .accessibilityLabel(Text(help))
         .onHover { hovering = $0 }
     }
 }
@@ -773,10 +899,8 @@ struct ComposerLayout: SwiftUI.Layout {
     static let leftInset: CGFloat = 9
     static let textInsets: CGFloat = 9 + 5
 
-    private func compactFieldWidth(_ width: CGFloat, _ subviews: LayoutSubviews) -> CGFloat {
-        let lead = subviews[0].sizeThatFits(.unspecified).width
-        let trail = subviews[2].sizeThatFits(.unspecified).width
-        return max(40, width - lead - trail - spacing * 2)
+    private func compactFieldWidth(_ width: CGFloat, lead: CGSize, trail: CGSize) -> CGFloat {
+        max(40, width - lead.width - trail.width - spacing * 2)
     }
 
     private func isExpanded(_ width: CGFloat, _ subviews: LayoutSubviews) -> Bool { expanded }
@@ -790,7 +914,7 @@ struct ComposerLayout: SwiftUI.Layout {
             let field = subviews[1].sizeThatFits(ProposedViewSize(width: width - Self.textInsets, height: nil))
             return CGSize(width: width, height: field.height + rowGap + row)
         }
-        let field = subviews[1].sizeThatFits(ProposedViewSize(width: compactFieldWidth(width, subviews), height: nil))
+        let field = subviews[1].sizeThatFits(ProposedViewSize(width: compactFieldWidth(width, lead: lead, trail: trail), height: nil))
         return CGSize(width: width, height: max(field.height, row))
     }
 
@@ -807,13 +931,35 @@ struct ComposerLayout: SwiftUI.Layout {
             subviews[0].place(at: CGPoint(x: b.minX, y: y + (row - lead.height) / 2), proposal: .unspecified)
             subviews[2].place(at: CGPoint(x: b.maxX - trail.width, y: y + (row - trail.height) / 2), proposal: .unspecified)
         } else {
-            let fw = compactFieldWidth(b.width, subviews)
+            let fw = compactFieldWidth(b.width, lead: lead, trail: trail)
             let field = subviews[1].sizeThatFits(ProposedViewSize(width: fw, height: nil))
             subviews[0].place(at: CGPoint(x: b.minX, y: b.midY - lead.height / 2), proposal: .unspecified)
             subviews[1].place(at: CGPoint(x: b.minX + lead.width + spacing, y: b.midY - field.height / 2),
                               proposal: ProposedViewSize(width: fw, height: field.height))
             subviews[2].place(at: CGPoint(x: b.maxX - trail.width, y: b.midY - trail.height / 2), proposal: .unspecified)
         }
+    }
+}
+
+// Observe the draft here so ordinary typing doesn't rebuild the attachment
+// strip, approval cards, model picker and the other composer controls.
+private struct ComposerHint: View {
+    let hint: String
+    @Binding var text: String
+    let onDraftChange: () -> Void
+
+    var body: some View {
+        Text(hint)
+            .font(.system(size: 14))
+            .foregroundStyle(.tertiary)
+            .lineLimit(1)
+            .padding(.top, (28 - ComposerTextView.lineHeight) / 2 + ComposerTextView.inset)
+            .frame(height: 28, alignment: .topLeading)
+            .padding(.leading, 28 + 4)
+            .opacity(text.isEmpty ? 1 : 0)
+            .animation(text.isEmpty ? .easeOut(duration: 0.12) : nil, value: text.isEmpty)
+            .allowsHitTesting(false)
+            .onChange(of: text) { onDraftChange() }
     }
 }
 
@@ -840,13 +986,19 @@ struct ComposerBox: View {
     }
     private var attachments: [Attachment] { editing.map { model.edits[$0]?.attachments ?? [] } ?? model.draftAttachments }
 
+    static func shouldExpand(_ text: String, room: CGFloat, expanded: Bool) -> Bool {
+        guard !text.isEmpty else { return false }
+        // Multiline text always expands. Don't shape a large paste just to
+        // discover a line break. Also handle CRLF as one grapheme cluster.
+        let string = text as NSString
+        if string.rangeOfCharacter(from: .newlines).location != NSNotFound { return true }
+        let width = ceil(string.size(withAttributes: [.font: composerFont]).width)
+        return width > room - (expanded ? 24 : 6)
+    }
+
     private func updateExpanded() {
         guard boxWidth > 0 else { return }
-        let t = text.wrappedValue
-        let textWidth = ceil((t as NSString).size(withAttributes: [.font: composerFont]).width)
-        let room = boxWidth - 28 - trailingWidth - 8
-        // A little slack before going back to one line, so it doesn't flicker.
-        let want = t.contains("\n") || textWidth > room - (expanded ? 24 : 6)
+        let want = Self.shouldExpand(text.wrappedValue, room: boxWidth - 28 - trailingWidth - 8, expanded: expanded)
         guard want != expanded else { return }
         if Date().timeIntervalSince(appeared) > 0.3 {
             withAnimation(.smooth(duration: 0.3)) { expanded = want }
@@ -858,7 +1010,7 @@ struct ComposerBox: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if editing == nil, let a = model.approval {
-                ApprovalCard(approval: a, provider: providerOf(model.model).name) { model.answer($0) }
+                ApprovalCard(approval: a, provider: model.approvalProvider.name) { model.answer($0, request: a.id) }
                     .id(a.id)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -894,6 +1046,7 @@ struct ComposerBox: View {
                     onAttach: { model.attach($0, toEdit: editing) },
                     onEscape: { if let id = editing { model.cancelEdit(id) } else { model.onHide?() } },
                     onUpWhenEmpty: editing != nil ? nil : { model.editLast() })
+                    .id(editing ?? model.chat.id)
                 trailing
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { trailingWidth = $0; updateExpanded() }
             }
@@ -902,20 +1055,10 @@ struct ComposerBox: View {
             // only grows upwards from its bottom edge, so the hint never moves:
             // it fades in on the spot when the text is gone, and goes at once on typing.
             .overlay(alignment: .bottomLeading) {
-                Text(hint)
-                    .font(.system(size: 14))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .padding(.top, (28 - ComposerTextView.lineHeight) / 2 + ComposerTextView.inset)
-                    .frame(height: 28, alignment: .topLeading)
-                    .padding(.leading, 28 + 4)
-                    .opacity(text.wrappedValue.isEmpty ? 1 : 0)
-                    .animation(text.wrappedValue.isEmpty ? .easeOut(duration: 0.12) : nil, value: text.wrappedValue.isEmpty)
-                    .allowsHitTesting(false)
+                ComposerHint(hint: hint, text: text, onDraftChange: updateExpanded)
             }
         }
         .animation(.spring(duration: 0.32, bounce: 0.15), value: attachments.isEmpty)
-        .onChange(of: text.wrappedValue) { updateExpanded() }
         .onAppear { appeared = Date(); updateExpanded() }
     }
 
@@ -932,6 +1075,9 @@ struct ComposerBox: View {
                     IconButton(symbol: "stop.circle.fill", help: "Stop (⌘.)", size: 16) { model.stop() }
                         .transition(.opacity.combined(with: .scale(scale: 0.8)))
                 }
+            }
+            if editing == nil, model.isSide, model.chat.messages.isEmpty {
+                SideContextButton(model: model)
             }
             HStack(spacing: 0) {
                 ModelMenu(model: model)
@@ -1052,11 +1198,11 @@ struct UsageDetails: View {
                 Text("Available again \(Self.when(back, withDay: true))").font(.system(size: 12))
             }
             if u.isCurrent, let reset = u.resetsAt {
-                Text("5-hour: \(Int(u.fiveHourPercent.rounded()))% · resets \(Self.when(reset, withDay: false))")
+                Text("5-hour: \(Usage.remaining(u.fiveHourPercent)) · resets \(Self.when(reset, withDay: false))")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
             if u.weekIsCurrent, let week = u.weekPercent {
-                Text("Weekly: \(Int(week.rounded()))%" + (u.weekResetsAt.map { " · resets \(Self.when($0, withDay: true))" } ?? ""))
+                Text("Weekly: \(Usage.remaining(week))" + (u.weekResetsAt.map { " · resets \(Self.when($0, withDay: true))" } ?? ""))
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
         }
@@ -1139,7 +1285,16 @@ struct ModelMenu: View {
 
     private func show() {
         let menu = NSMenu()
-        for p in [Provider.claude, .codex] { addSection(p, to: menu) }
+        model.refreshConnectionsIfNeeded()
+        for p in [Provider.claude, .codex] where model.connected?.contains(p) == true { addSection(p, to: menu) }
+        if menu.items.isEmpty {
+            menu.addItem(ClosureMenuItem(title: "Connect a provider…") { [model] in
+                UserDefaults.standard.set("advanced", forKey: "settingsTab")
+                model.openSettings?()
+            })
+            popUpAbove(menu, screenRect(frame), alignRight: true)
+            return
+        }
         // Hold Option: Settings… shows at the bottom (a menu can't watch keys
         // itself, so the Option key is checked while the menu is open).
         let separator = NSMenuItem.separator()
@@ -1166,22 +1321,20 @@ struct ModelMenu: View {
         let all = model.models.filter { $0.provider == p }
         guard !all.isEmpty else { return }
         menu.addItem(headerItem(p))
-        // Main: Opus and Sonnet; Codex's GPT 6 models (not Terra or Luna). The rest under More.
-        let main = p == .claude
-            ? all.filter { !$0.value.contains("-") && !["haiku", "fable"].contains($0.value) }
-            : all.filter { $0.value.contains("gpt-6") && !$0.value.contains("terra") && !$0.value.contains("luna") }
+        let main = ModelOption.featured(all)
         let more = all.filter { !main.contains($0) }
-        for m in main.isEmpty ? all : main { menu.addItem(item(m)) }
-        if !more.isEmpty && !main.isEmpty {
+        for m in main { menu.addItem(item(m)) }
+        if !more.isEmpty {
             let sub = NSMenu()
             for m in more { sub.addItem(item(m)) }
             let moreItem = NSMenuItem(title: "More", action: nil, keyEquivalent: "")
+            if more.contains(where: { $0.value == model.model }) { moreItem.state = .on }
             moreItem.submenu = sub
             menu.addItem(moreItem)
         }
     }
 
-    // "Claude · 15% used" in the section-header style, then the reset time,
+    // "Claude · 85% left" in the section-header style, then the reset time,
     // smaller and dimmer, on the same line.
     private func headerItem(_ p: Provider) -> NSMenuItem {
         let title = NSMutableAttributedString(string: header(p), attributes: [
@@ -1197,7 +1350,7 @@ struct ModelMenu: View {
         }
         // The weekly figure on a line of its own too, so the menu stays narrow.
         if let u = model.usage[p], u.weekIsCurrent, let week = u.weekPercent {
-            title.append(NSAttributedString(string: "\nweek \(Int(week.rounded()))%", attributes: small))
+            title.append(NSAttributedString(string: "\nweek \(Usage.remaining(week))", attributes: small))
         }
         let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         item.attributedTitle = title
@@ -1207,10 +1360,9 @@ struct ModelMenu: View {
 
     private func header(_ p: Provider) -> String {
         guard let u = model.usage[p] else { return p.name }
-        // After the 5-hour window resets, nothing has been used in the new one.
         if u.isExhausted { return "\(p.name) · limit" }
-        let five = u.isCurrent ? Int(u.fiveHourPercent.rounded()) : 0
-        return "\(p.name) · \(five)%"
+        guard u.isCurrent else { return p.name }
+        return "\(p.name) · \(Usage.remaining(u.fiveHourPercent))"
     }
 
     private func item(_ m: ModelOption) -> NSMenuItem {
@@ -1231,20 +1383,45 @@ struct MadeFileCard: View {
         return [size, tildePath(url.deletingLastPathComponent().path)].compactMap { $0 }.joined(separator: " · ")
     }
 
-    var body: some View {
+    private func identity(compact: Bool) -> some View {
         HStack(spacing: 10) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(width: 32, height: 32)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(url.lastPathComponent).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                .resizable().frame(width: 32, height: 32).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(url.lastPathComponent).font(.system(size: 13, weight: .semibold))
+                    .lineLimit(compact ? 2 : 1).truncationMode(.middle)
                     .textSelection(.enabled)
-                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
             }
-            Spacer(minLength: 8)
-            if FileInfo.safeToOpen(url.pathExtension) {
-                Button("Open") { NSWorkspace.shared.open(url) }
+        }
+        .help(url.path)
+    }
+
+    private var actions: some View {
+        HStack(spacing: 8) {
+            if MadeFiles.canOpen(url) { Button("Open") { open() } }
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } label: {
+                Label("Show in Finder", systemImage: "folder").labelStyle(.iconOnly)
             }
-            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            .help("Show in Finder")
             Button("Save…") { save() }
+        }
+        .fixedSize()
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                identity(compact: false).frame(minWidth: 158, maxWidth: .infinity, alignment: .leading)
+                actions
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                identity(compact: true).frame(maxWidth: .infinity, alignment: .leading)
+                actions.frame(maxWidth: .infinity, alignment: .trailing)
+            }
         }
         .controlSize(.small)
         .padding(.horizontal, 12).padding(.vertical, 10)
@@ -1256,10 +1433,14 @@ struct MadeFileCard: View {
                 NSPasteboard.general.writeObjects([url as NSURL])
                 Haptics.confirm()
             }
-            if FileInfo.safeToOpen(url.pathExtension) { Button("Open") { NSWorkspace.shared.open(url) } }
+            if MadeFiles.canOpen(url) { Button("Open") { open() } }
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             Button("Save…") { save() }
         }
+    }
+
+    private func open() {
+        guard MadeFiles.canOpen(url), NSWorkspace.shared.open(url) else { return NSSound.beep() }
     }
 
     private func save() {
@@ -1269,19 +1450,20 @@ struct MadeFileCard: View {
         panel.canCreateDirectories = true
         panel.level = .floating + 1
         guard panel.runModal() == .OK, let dest = panel.url, dest != url else { return }
-        try? FileManager.default.removeItem(at: dest)
-        if (try? FileManager.default.copyItem(at: url, to: dest)) != nil { Haptics.confirm() } else { NSSound.beep() }
+        do {
+            try MadeFiles.saveCopy(from: url, to: dest)
+            Haptics.confirm()
+        } catch {
+            NSAlert(error: error).runModal()
+        }
     }
 }
 
-// What the running answer wants to do (file editing), and the user's choice:
-// Deny, Allow for this chat (that kind of change, or that program), Allow.
+// Each decision covers only the request currently on screen.
 struct ApprovalCard: View {
     let approval: Approval
     let provider: String
     let onAnswer: (Approval.Decision) -> Void
-    // The arrow's popup: Allow Everything in This Chat.
-    @State private var more = false
 
     private var icon: String {
         switch approval.kind {
@@ -1291,31 +1473,18 @@ struct ApprovalCard: View {
         }
     }
 
-    // The command's program set apart (italic, monospaced) from the words around it.
-    private var forChat: Text {
-        switch approval.kind {
-        case _ where approval.deletes: return Text("Always Allow Deleting in This Chat")
-        case .edit: return Text("Allow All Edits in This Chat")
-        case .read: return Text("Allow All Reading in This Chat")
-        case .command:
-            let program = approval.scope.hasPrefix("command:") ? String(approval.scope.dropFirst(8)) : ""
-            let names = program.components(separatedBy: ", ")
-            guard !program.isEmpty, names.count <= 3, program.count <= 28 else { return Text("Always Allow These in This Chat") }
-            // Each name set apart; the words between them plain: "cp and unzip".
-            var list = Text("")
-            for (i, name) in names.enumerated() {
-                if i > 0 { list = list + Text(i == names.count - 1 ? " and " : ", ") }
-                list = list + Text(name).italic().monospaced()
-            }
-            return Text("Always Allow ") + list + Text(" in This Chat")
-        }
+    private var allowButton: some View {
+        Button(approval.deletes ? "Allow Deletion Once" : "Allow Once") { onAnswer(.allow) }
+            .buttonStyle(.borderedProminent)
+            .tint(approval.deletes ? Color.red : Color.accentColor)
+            .fixedSize()
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 Image(systemName: icon).font(.system(size: 12, weight: .semibold)).foregroundStyle(.orange)
-                Text("\(provider) wants to: \(approval.title)").font(.system(size: 13, weight: .semibold))
+                Text("\(provider) · \(approval.title)").font(.system(size: 13, weight: .semibold))
                     .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             }
             if !approval.detail.isEmpty {
@@ -1333,56 +1502,27 @@ struct ApprovalCard: View {
             if approval.deletes {
                 let parts = approval.kind == .command ? Approval.deletions(approval.detail) : []
                 VStack(alignment: .leading, spacing: 2) {
-                    Label(parts.isEmpty ? "This deletes files." : "This deletes files:", systemImage: "trash")
+                    Label("This may delete files", systemImage: "trash")
                         .font(.system(size: 11, weight: .medium))
-                    ForEach(parts, id: \.self) { Text($0).font(.system(size: 10.5, design: .monospaced)).lineLimit(2) }
+                    if parts != [approval.detail.trimmingCharacters(in: .whitespacesAndNewlines)] {
+                        ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
+                            Text(part).font(.system(size: 10.5, design: .monospaced)).lineLimit(2)
+                        }
+                    }
                 }
                 .foregroundStyle(.red)
             }
-            HStack(alignment: .top, spacing: 6) {
-                Button("Deny") { onAnswer(.deny) }
-                Spacer()
-                // One split button: this kind for the chat; its arrow opens
-                // the button itself downwards into a second row, everything
-                // (but deleting) for the rest of the chat.
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 0) {
-                        Button { onAnswer(.allowForChat) } label: {
-                            forChat.padding(.leading, 8).padding(.trailing, 7).frame(height: 22).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        Spacer(minLength: 0)
-                        Rectangle().fill(Color.primary.opacity(0.18)).frame(width: 0.5, height: 13)
-                        Button { withAnimation(.smooth(duration: 0.25)) { more.toggle() } } label: {
-                            Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .bold))
-                                .rotationEffect(.degrees(more ? 180 : 0))
-                                .frame(width: 20, height: 22).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("More ways to allow")
-                    }
-                    if more {
-                        Rectangle().fill(Color.primary.opacity(0.1)).frame(height: 0.5).padding(.horizontal, 6)
-                        Button { onAnswer(.allowEverything) } label: {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("Allow Everything in This Chat")
-                                Text(approval.deletes ? "Allows this once. Other deletions still ask." : "Except deleting files")
-                                    .font(.system(size: 10)).foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 8).padding(.vertical, 5)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Button("Deny") { onAnswer(.deny) }.fixedSize()
+                    Spacer(minLength: 0)
+                    allowButton
                 }
-                .font(.system(size: 11))
-                .fixedSize()
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.08)))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                Button("Allow") { onAnswer(.allow) }.buttonStyle(.borderedProminent)
+                VStack(alignment: .trailing, spacing: 8) {
+                    Button("Deny") { onAnswer(.deny) }
+                    allowButton
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
             }
             .controlSize(.small)
         }
@@ -1425,9 +1565,13 @@ struct AttachmentStrip: View {
         Group {
             ScrollView(.horizontal, showsIndicators: false) {
                 TwoRowLayout(width: visible - 4) {
+                    let hoveredID = hovered
                     ForEach(attachments) { a in
-                        AttachmentChip(attachment: a, onRemove: onRemove, onRemoveAll: onRemoveAll, showRemove: hovered == a.id)
-                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("strip")) } action: { frames[a.id] = $0 }
+                        AttachmentChip(attachment: a, onRemove: onRemove, onRemoveAll: onRemoveAll, showRemove: hoveredID == a.id)
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("strip")) } action: {
+                                if onRemove != nil { frames[a.id] = $0 }
+                            }
+                            .onDisappear { frames[a.id] = nil }
                             .id(a.id)
                             .transition(.scale(scale: 0.5).combined(with: .opacity))
                     }
@@ -1462,11 +1606,15 @@ struct AttachmentStrip: View {
         // pictures (SwiftUI's continuous hover stopped updating there).
         // Clicks on the ✕ shown are taken here too: SwiftUI placed the
         // left attachments' click areas off their ✕, like their hover areas.
-        .overlay(PointerTracker(clickRect: hovered.flatMap { frames[$0] }.map(Self.removeRect)) { p in
-            if p != pointer { pointer = p }
-        } onClick: {
-            if let id = hovered, let a = attachments.first(where: { $0.id == id }) { onRemove?(a) }
-        })
+        .overlay {
+            if let onRemove {
+                PointerTracker(clickRect: hovered.flatMap { frames[$0] }.map(Self.removeRect)) { p in
+                    if p != pointer { pointer = p }
+                } onClick: {
+                    if let id = hovered, let a = attachments.first(where: { $0.id == id }) { onRemove(a) }
+                }
+            }
+        }
     }
 }
 
@@ -1478,19 +1626,24 @@ struct TwoRowLayout: SwiftUI.Layout {
     var spacing: CGFloat = 6
 
     private func rows(_ sizes: [CGSize]) -> [[Int]] {
-        func span(_ r: some Collection<Int>) -> CGFloat { r.map { sizes[$0].width }.reduce(0, +) + spacing * CGFloat(max(0, r.count - 1)) }
+        // Prefix sums keep both wrapping passes linear for large drops.
+        var ends: [CGFloat] = [0]
+        for size in sizes { ends.append(ends[ends.count - 1] + size.width + spacing) }
+        func span(_ range: Range<Int>) -> CGFloat {
+            range.isEmpty ? 0 : ends[range.upperBound] - ends[range.lowerBound] - spacing
+        }
         let all = Array(sizes.indices)
         // Two stay side by side (scrolling if wide): rows from three on.
-        guard width > 0, sizes.count > 2, span(all) > width else { return [all] }
+        guard width > 0, sizes.count > 2, span(0..<sizes.count) > width else { return [all] }
         var first: [Int] = []
         for i in all {
-            if !first.isEmpty, span(first + [i]) > width { break }
+            if !first.isEmpty, span(0..<(i + 1)) > width { break }
             first.append(i)
         }
         let rest = Array(all.dropFirst(first.count))
-        if span(rest) <= width { return [first, rest] }
+        if span(first.count..<sizes.count) <= width { return [first, rest] }
         // Halve by width.
-        let half = span(all) / 2
+        let half = span(0..<sizes.count) / 2
         var k = 1
         while k < sizes.count - 1, span(0..<k) + spacing + sizes[k].width / 2 < half { k += 1 }
         return [Array(0..<k), Array(k..<sizes.count)]
@@ -1579,7 +1732,10 @@ struct AttachmentChip: View {
     var showRemove: Bool?
     @State private var hovering = false
     // A small cached copy of the image (Thumbnails), never the full image.
+    @Environment(\.chatImagesActive) private var chatImagesActive
+    @State private var chipVisible = false
     @State private var thumbnail: NSImage?
+    @State private var thumbnailID: UUID?
     // The image can't be read: shown like a file.
     @State private var unreadable = false
 
@@ -1587,7 +1743,7 @@ struct AttachmentChip: View {
         Group {
             if attachment.kind == .image && !unreadable {
                 Group {
-                    if let image = thumbnail ?? Thumbnails.cached(attachment.path) {
+                    if chatImagesActive, let image = thumbnail ?? Thumbnails.cached(attachment.path) {
                         Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
                     } else {
                         Color.primary.opacity(0.07)
@@ -1595,13 +1751,14 @@ struct AttachmentChip: View {
                 }
                 .frame(width: 54, height: 54)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
-                .onAppear {
-                    guard thumbnail == nil else { return }
-                    Thumbnails.load(attachment.path) { image in
-                        thumbnail = image
-                        unreadable = image == nil
-                    }
+                .onScrollVisibilityChange(threshold: 0.01) { visible in
+                    chipVisible = visible
+                    if visible && chatImagesActive { loadThumbnail() } else { releaseThumbnail() }
                 }
+                .onChange(of: chatImagesActive) { _, active in
+                    if active && chipVisible { loadThumbnail() } else { releaseThumbnail() }
+                }
+                .onDisappear { chipVisible = false; releaseThumbnail() }
             } else {
                 HStack(spacing: 6) {
                     Image(nsImage: Thumbnails.icon(attachment.path)).resizable().frame(width: 22, height: 22)
@@ -1614,7 +1771,7 @@ struct AttachmentChip: View {
         }
         // Double-click opens the file. Only on the picture: on the remove
         // button too, every click on it waited to see if a second followed.
-        .onTapGesture(count: 2) { NSWorkspace.shared.open(attachment.url) }
+        .onTapGesture(count: 2) { openAttachment() }
         .overlay(alignment: onRemove == nil ? .topTrailing : .topLeading) {
             if let onRemove, showRemove ?? hovering {
                 Button { onRemove(attachment) } label: {
@@ -1631,7 +1788,7 @@ struct AttachmentChip: View {
         .help(attachment.name)
         .contextMenu {
             Button(attachment.kind == .image ? "Copy Image" : "Copy") { copyAttachment() }
-            Button("Open") { NSWorkspace.shared.open(attachment.url) }
+            Button("Open") { openAttachment() }
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([attachment.url]) }
             if let onRemove {
                 Divider()
@@ -1641,8 +1798,29 @@ struct AttachmentChip: View {
         }
     }
 
+    private func loadThumbnail() {
+        guard thumbnail == nil, thumbnailID == nil else { return }
+        thumbnailID = Thumbnails.load(attachment.path) { image in
+            thumbnailID = nil
+            thumbnail = image
+            unreadable = image == nil
+        }
+    }
+
+    private func releaseThumbnail() {
+        if let thumbnailID { Thumbnails.cancel(attachment.path, id: thumbnailID) }
+        thumbnailID = nil
+        thumbnail = nil
+    }
+
+    private func openAttachment() {
+        guard attachment.isAvailable else { return NSSound.beep() }
+        NSWorkspace.shared.open(attachment.url)
+    }
+
     // An image as the picture itself (and its file); anything else as the file.
     private func copyAttachment() {
+        guard attachment.isAvailable else { return NSSound.beep() }
         let pb = NSPasteboard.general
         pb.clearContents()
         var items: [NSPasteboardWriting] = []
@@ -1669,6 +1847,23 @@ final class WheelClock {
     func stop() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+    }
+}
+
+// Track the live answer outside the transcript builder. Each reveal tick
+// only needs to update its row and decide whether to follow the bottom.
+private struct AnswerFollower: View {
+    let model: ChatModel
+    let needsScroll: Bool
+    let follow: () -> Void
+
+    var body: some View {
+        Color.clear.frame(width: 0, height: 0)
+            // Skip observing each streamed character while the entire
+            // answer fits. Crossing the bottom also triggers this observer.
+            .onChange(of: needsScroll && model.revealId != nil ? model.revealed : nil) { _, text in
+                if text != nil || needsScroll { follow() }
+            }
     }
 }
 
@@ -1795,7 +1990,7 @@ struct MessagesView: View {
             }
             // One dot per question on the right: hover to read it, click to go there.
             .overlay(alignment: .trailing) {
-                let questions = model.chat.messages.filter { $0.role == .user }
+                let questions = model.questionRail && scrollable ? model.chat.messages.filter { $0.role == .user } : []
                 if model.questionRail, scrollable, questions.count >= 3 {
                     QuestionRail(questions: questions, current: currentQuestion, summaries: model.questionSummaries) { id in
                         jumpToQuestion(id, using: proxy)
@@ -1859,7 +2054,7 @@ struct MessagesView: View {
             }
             .onAppear {
                 proxy.scrollTo("bottom", anchor: .bottom)
-                wheel.start()
+                if model.shown { wheel.start() }
                 model.onWidthResize = { phase in
                     switch phase {
                     case .began:
@@ -1884,7 +2079,15 @@ struct MessagesView: View {
                 guard let f = model.flash, let m = model.chat.messages.first(where: { $0.id == f.id }) else { return }
                 atBottom = false
                 followPausedUntil = Date().addingTimeInterval(0.6)
-                revealQuestion(f.id, anchor: UnitPoint(x: 0.5, y: quoteFraction(f.quote, in: m.text)), using: proxy)
+                let fraction: CGFloat
+                if let mark = f.answerHighlight {
+                    let blocks = MarkdownCache.shared.blocks(for: m.id, text: MadeFiles.clean(m.text))
+                    let length = TextGroup.renderedText(from: blocks).length
+                    fraction = max(0, min(1, CGFloat(mark.range.lowerBound) / CGFloat(max(1, length))))
+                } else {
+                    fraction = quoteFraction(f.quote, in: m.text)
+                }
+                revealQuestion(f.id, anchor: UnitPoint(x: 0.5, y: fraction), using: proxy)
             }
             .onChange(of: model.chat.messages.count) {
                 // Another version of an edited question: stays exactly where it is.
@@ -1896,19 +2099,24 @@ struct MessagesView: View {
                 // Sent: the answer is followed, whatever was scrolled before.
                 atBottom = true
                 followPausedUntil = Date().addingTimeInterval(0.5)
+                let chatID = model.chat.id
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                    guard model.chat.id == chatID, atBottom, reading.anchor == nil, !model.showingHistory else { return }
                     withAnimation(.smooth(duration: 0.4)) { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
             }
-            .onChange(of: model.revealed) {
-                // Not in the middle of a scroll of yours (the wheel or trackpad just moved).
-                if atBottom, reading.anchor == nil, Date().timeIntervalSince(wheel.last) > 0.25, Date() >= followPausedUntil {
-                    proxy.scrollTo("bottom", anchor: .bottom)
+            .background {
+                AnswerFollower(model: model, needsScroll: atBottom && fromBottom > 0.5) {
+                    if atBottom, reading.anchor == nil, Date().timeIntervalSince(wheel.last) > 0.25, Date() >= followPausedUntil {
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
                 }
             }
             .onChange(of: model.chat.id) {
                 collapsingQuestion = nil
                 expandedQuestions.removeAll()
+                let currentIDs = Set(model.chat.messages.map(\.id))
+                heights = heights.filter { currentIDs.contains($0.key) }
                 reading.cancelRestore()
                 atBottom = true
                 proxy.scrollTo("bottom", anchor: .bottom)
@@ -1918,10 +2126,16 @@ struct MessagesView: View {
             // stay with the end of the answer, never left in empty space.
             .onChange(of: model.approval?.id) {
                 guard atBottom else { return }
+                let chatID = model.chat.id, approvalID = model.approval?.id
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    guard model.chat.id == chatID, model.approval?.id == approvalID,
+                          atBottom, reading.anchor == nil, !model.showingHistory else { return }
                     withAnimation(.smooth(duration: 0.3)) { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
             }
+        }
+        .onChange(of: model.shown) { _, shown in
+            if shown { wheel.start() } else { wheel.stop(); reading.cancelRestore() }
         }
     }
 
@@ -2020,7 +2234,7 @@ struct MessagesView: View {
             guard model.questionRail else { return }
             let messages = model.chat.messages
             guard let id = reading.firstVisible(in: viewport)?.id,
-                  let index = messages.firstIndex(where: { $0.id == id }) else {
+                  let index = messages.lastIndex(where: { $0.id == id }) else {
                 currentQuestion = nil
                 return
             }
@@ -2054,23 +2268,32 @@ struct FindBar: View {
             TextField("Find in chat", text: query)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12.5))
-                .frame(width: 130)
+                .frame(minWidth: 44, idealWidth: 126, maxWidth: 126)
                 .focused($focused)
                 .onSubmit { model.findStep(NSEvent.modifierFlags.contains(.shift) ? -1 : 1); focused = true }
                 .onExitCommand { model.closeFind() }
                 .onKeyPress(.downArrow) { model.findStep(1); return .handled }
                 .onKeyPress(.upArrow) { model.findStep(-1); return .handled }
             if !(model.findQuery ?? "").isEmpty {
-                Text(count == 0 ? "None" : "\(min(model.findIndex, count - 1) + 1) of \(count)")
+                IconButton(symbol: "xmark.circle.fill", help: "Clear search", size: 11, diameter: 18) {
+                    query.wrappedValue = ""
+                    focused = true
+                }
+            }
+            if !(model.findQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    Text(count == 0 ? "No matches" : "\(min(model.findIndex, count - 1) + 1) of \(count)").fixedSize()
+                    Text("\(count)").fixedSize()
+                }
                     .font(.system(size: 11)).monospacedDigit()
                     .foregroundStyle(.secondary)
-                    .fixedSize()
             }
-            HStack(spacing: 0) {
-                IconButton(symbol: "chevron.up", help: "Previous (⇧↩)", size: 10.5, diameter: 22) { model.findStep(-1) }
-                IconButton(symbol: "chevron.down", help: "Next (↩)", size: 10.5, diameter: 22) { model.findStep(1) }
+            if count > 0 {
+                HStack(spacing: 0) {
+                    IconButton(symbol: "chevron.up", help: "Previous (⇧↩)", size: 10.5, diameter: 22) { model.findStep(-1) }
+                    IconButton(symbol: "chevron.down", help: "Next (↩)", size: 10.5, diameter: 22) { model.findStep(1) }
+                }
             }
-            .disabled(count == 0)
             IconButton(symbol: "xmark", help: "Close (Esc)", size: 10, diameter: 22) { model.closeFind() }
         }
         .padding(.leading, 10)
@@ -2225,8 +2448,8 @@ final class RailState {
         coastTimer?.invalidate()
         guard abs(velocity) > 2 else { settle(); return }
         var last = Date()
-        coastTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
-            guard let self else { return }
+        coastTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
             let now = Date(), dt = now.timeIntervalSince(last)
             last = now
             self.velocity *= exp(-4.5 * dt)
@@ -2427,6 +2650,11 @@ enum QuestionExcerpt {
     static func isLong(_ text: String) -> Bool { end(of: text) != text.endIndex }
 
     static func end(of text: String) -> String.Index {
+        // Most questions fit in one line. Avoid walking their graphemes on
+        // every frame of the answer. Non-ASCII line separators use the full path.
+        if text.utf8.count <= 720 && text.utf8.allSatisfy({ $0 >= 32 && $0 < 128 }) {
+            return text.endIndex
+        }
         var index = text.startIndex
         var breaks = 0
         for _ in 0..<720 {
@@ -2458,10 +2686,15 @@ struct MessageRow: View {
                 ComposerBox(model: model, editing: message.id).modifier(CardStyle())
             } else {
                 if !message.attachments.isEmpty {
-                    HStack(spacing: 6) {
-                        Spacer(minLength: 0)
-                        ForEach(message.attachments) { AttachmentChip(attachment: $0) }
+                    ViewThatFits(in: .horizontal) {
+                        if message.attachments.count <= 8 {
+                            HStack(spacing: 6) {
+                                ForEach(message.attachments) { AttachmentChip(attachment: $0) }
+                            }
+                        }
+                        AttachmentStrip(attachments: message.attachments)
                     }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
                 }
                 if let quote = message.quote {
                     ReplyChip(reply: ReplyNote(quote: quote, note: "")).frame(maxWidth: 480, alignment: .trailing)
@@ -2565,11 +2798,12 @@ struct MessageRow: View {
             }
             if running && text.isEmpty {
                 // Waiting for the first words: dots, unless the model says what it's doing.
-                if let status = model.status { ThinkingLabel(text: status) } else { TypingDots(paused: !model.shown) }
+                if let status = model.status { ThinkingLabel(text: status, visible: model.shown) } else { TypingDots(paused: !model.shown) }
             } else {
-                if running, let status = model.status { ThinkingLabel(text: status) }
+                if running, let status = model.status { ThinkingLabel(text: status, visible: model.shown) }
                 if !text.isEmpty {
-                    MarkdownView(text: text, id: message.id, fadeTail: revealing ? model.fadeTail : 0, highlights: model.highlights(message))
+                    MarkdownView(text: text, id: message.id, fadeTail: revealing ? model.fadeTail : 0,
+                                 highlights: model.highlights(message), answerHighlights: model.answerHighlights(message))
                 }
             }
             // Files it made or changed (file editing), to open or save.
@@ -2646,6 +2880,7 @@ struct ErrorActionButton: View {
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
         .help(help)
+        .accessibilityLabel(Text(help))
         .onHover { hovering = $0 }
     }
 }
@@ -2699,6 +2934,7 @@ struct TypingDots: View {
 
 struct ThinkingLabel: View {
     let text: String
+    let visible: Bool
     @State private var pulse = false
 
     var body: some View {
@@ -2707,8 +2943,8 @@ struct ThinkingLabel: View {
             .foregroundStyle(.secondary)
             .lineLimit(1)
             .opacity(pulse ? 0.45 : 1)
-            .animation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true), value: pulse)
-            .onAppear { pulse = true }
+            .animation(visible ? .easeInOut(duration: 0.8).repeatForever(autoreverses: true) : nil, value: pulse)
+            .onChange(of: visible, initial: true) { pulse = visible }
     }
 }
 
@@ -2765,7 +3001,7 @@ func highlighted(_ text: String, _ terms: [String]) -> AttributedString {
         var range = NSRange(location: 0, length: ns.length)
         while true {
             let found = ns.range(of: term, options: [.caseInsensitive, .diacriticInsensitive], range: range)
-            guard found.location != NSNotFound, let r = Range(found, in: text),
+            guard found.location != NSNotFound, found.length > 0, let r = Range(found, in: text),
                   let a = AttributedString.Index(r.lowerBound, within: out),
                   let b = AttributedString.Index(r.upperBound, within: out) else { break }
             out[a..<b].foregroundColor = .accentColor
@@ -2788,42 +3024,49 @@ struct HistoryList: View {
     @FocusState private var searchFocused: Bool
     @FocusState private var renameFocused: Bool
 
-    private struct Row: Identifiable {
-        var hit: ChatStore.Hit
-        var depth: Int
-        var children: Int
-        var isLast: Bool
-        var id: UUID { hit.id }
+    private struct Request: Equatable {
+        let text: String
+        let revision: Int
     }
 
-    // Forks sit under their original chat, unless searching.
-    private func rows() -> [Row] {
-        _ = model.history
-        let hits = ChatStore.shared.search(query)
-        guard query.trimmingCharacters(in: .whitespaces).isEmpty else {
-            return hits.map { Row(hit: $0, depth: 0, children: 0, isLast: false) }
-        }
-        let ids = Set(hits.map(\.id))
-        var kids: [UUID: [ChatStore.Hit]] = [:]
-        var roots: [ChatStore.Hit] = []
-        for h in hits {
-            if let p = h.summary.parentId, ids.contains(p) { kids[p, default: []].append(h) } else { roots.append(h) }
-        }
-        let latest = { (h: ChatStore.Hit) in ([h] + (kids[h.id] ?? [])).map(\.summary.updatedAt).max() ?? h.summary.updatedAt }
-        var out: [Row] = []
-        for root in roots.sorted(by: { latest($0) > latest($1) }) {
-            let children = (kids[root.id] ?? []).sorted { $0.summary.title.localizedStandardCompare($1.summary.title) == .orderedAscending }
-            out.append(Row(hit: root, depth: 0, children: children.count, isLast: false))
-            if !collapsed.contains(root.id) {
-                for (i, c) in children.enumerated() {
-                    out.append(Row(hit: c, depth: 1, children: 0, isLast: i == children.count - 1))
-                }
+    @State private var completed: Request?
+    @State private var matches = [ChatStore.Hit]()
+    @State private var openWhenReady: String?
+
+    private var request: Request {
+        Request(text: query.trimmingCharacters(in: .whitespacesAndNewlines),
+                revision: ChatStore.shared.historySearch.revision)
+    }
+
+    @MainActor private func search(_ key: Request) async {
+        guard !key.text.isEmpty else { matches = []; completed = nil; return }
+        do {
+            try await Task.sleep(for: .milliseconds(85))
+            let scan = ChatStore.shared.searchSnapshot()
+            let hits = try await scan.backgroundResults(key.text)
+            guard !Task.isCancelled, request == key, model.showingHistory else { return }
+            matches = hits
+            completed = key
+            if openWhenReady == key.text {
+                openWhenReady = nil
+                if let first = hits.first { model.open(first.id) }
             }
+        } catch { /* A newer query or dismissed list superseded this scan. */ }
+    }
+
+    private typealias Row = HistoryItem
+
+    private func rows() -> [Row] {
+        if !request.text.isEmpty {
+            guard completed == request else { return [] }
+            return matches.map { Row(hit: $0, depth: 0, children: 0, isLast: false) }
         }
-        return out
+        return HistoryItem.group(model.history, collapsed: collapsed)
     }
 
     var body: some View {
+        let key = request
+        let waiting = !key.text.isEmpty && completed != key
         let list = rows()
         VStack(spacing: 0) {
             HStack(spacing: 6) {
@@ -2834,13 +3077,20 @@ struct HistoryList: View {
                         .font(.system(size: 13))
                         .focused($searchFocused)
                         .onSubmit {
+                            if waiting { openWhenReady = key.text; return }
                             if let id = selected.flatMap({ s in list.first { $0.id == s }?.id }) ?? list.first?.id { model.open(id) }
                         }
                         .onExitCommand { model.toggleHistory() }
                         // ↑ ↓ move through the chats while typing stays in the search field.
                         .onKeyPress(.downArrow) { move(1, in: list); return .handled }
                         .onKeyPress(.upArrow) { move(-1, in: list); return .handled }
-                        .onChange(of: query) { selected = nil }
+                        .onChange(of: query) { selected = nil; renaming = nil; openWhenReady = nil }
+                    if !query.isEmpty {
+                        IconButton(symbol: "xmark.circle.fill", help: "Clear search", size: 12, diameter: 20) {
+                            query = ""
+                            searchFocused = true
+                        }
+                    }
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 30)
@@ -2854,7 +3104,7 @@ struct HistoryList: View {
             // Above the list, which is pulled up under it a little.
             .zIndex(1)
             if list.isEmpty {
-                Text(model.history.isEmpty ? "No chats yet" : "No matches")
+                Text(model.history.isEmpty ? "No chats yet" : waiting ? "Searching…" : "No matches")
                     .font(.system(size: 13)).foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -2897,6 +3147,7 @@ struct HistoryList: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .task(id: key) { await search(key) }
         .onAppear {
             // Type to search straight away.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { searchFocused = true }
@@ -2968,16 +3219,23 @@ struct HistoryRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text(highlighted(item.title.isEmpty ? "Untitled" : item.title, hit.terms))
-                        .font(.system(size: 13)).lineLimit(1)
+                        .font(.system(size: 13)).lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     if children > 0 {
                         Button(action: onToggle) {
-                            Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                                .frame(width: 16, height: 16)
-                                .contentShape(Rectangle())
+                            HStack(spacing: 3) {
+                                Text("\(children)").font(.system(size: 10, weight: .medium).monospacedDigit())
+                                Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                                    .font(.system(size: 8, weight: .semibold))
+                            }
+                            .padding(.horizontal, 6).frame(height: 18)
+                            .background(Capsule().fill(Color.primary.opacity(0.055)))
+                            .fixedSize()
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel(collapsed ? "Show \(children) forks" : "Hide forks")
                         .help(collapsed ? "Show \(children) fork\(children == 1 ? "" : "s")" : "Hide forks")
                     }
                 }
@@ -2996,7 +3254,7 @@ struct HistoryRow: View {
             } else if open || model.background[item.id] != nil {
                 ProgressView().controlSize(.mini).help("Answering…")
             } else {
-                Text(item.updatedAt, format: .relative(presentation: .named)).font(.system(size: 10)).foregroundStyle(.tertiary)
+                Text(item.updatedAt, format: .relative(presentation: .named, unitsStyle: .abbreviated)).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).fixedSize()
             }
         }
         .padding(.leading, 10).padding(.trailing, 6).padding(.vertical, hit.snippet == nil ? 0 : 5).frame(minHeight: 32)

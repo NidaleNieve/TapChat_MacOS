@@ -20,6 +20,7 @@ struct MarkdownView: View {
     var fadeTail = 0
     // Parts marked with Highlight.
     var highlights: [String] = []
+    var answerHighlights: [AnswerHighlight] = []
 
     var body: some View {
         // Read so a change of colors (Settings) restyles this answer.
@@ -33,7 +34,8 @@ struct MarkdownView: View {
                 case .code(let block):
                     BlockView(block: block, fadeTail: fade, highlights: highlights).equatable()
                 case .text(let blocks):
-                    TextGroup(blocks: blocks, fadeTail: fade, highlights: highlights).equatable()
+                    TextGroup(blocks: blocks, messageID: id, fadeTail: fade,
+                              highlights: highlights, answerHighlights: answerHighlights).equatable()
                 }
             }
         }
@@ -159,7 +161,7 @@ func highlighted(_ s: AttributedString, _ parts: [String]) -> AttributedString {
     for raw in parts where !raw.isEmpty {
         let (part, find) = markPart(raw)
         var from = a.startIndex
-        while from < a.endIndex, let r = a[from...].range(of: part) {
+        while !part.isEmpty, from < a.endIndex, let r = a[from...].range(of: part), r.upperBound > from {
             a[r].backgroundColor = find ? Color.orange.opacity(0.45) : Color.yellow.opacity(0.3)
             from = r.upperBound
         }
@@ -179,7 +181,7 @@ extension BlockView {
             var from = 0
             while from < text.length {
                 let r = text.range(of: part, range: NSRange(location: from, length: text.length - from))
-                guard r.location != NSNotFound else { break }
+                guard r.location != NSNotFound, r.length > 0 else { break }
                 a.addAttribute(.backgroundColor, value: markColor(find), range: r)
                 from = NSMaxRange(r)
             }
@@ -218,11 +220,14 @@ func markdownGroups(_ blocks: [MDBlock]) -> [MDGroup] {
 // text. Equal (skipped by SwiftUI) when it's the same blocks, fade and highlights.
 struct TextGroup: View, Equatable {
     let blocks: [MDBlock]
+    let messageID: UUID?
     var fadeTail = 0
     var highlights: [String] = []
+    var answerHighlights: [AnswerHighlight] = []
 
     static func == (a: TextGroup, b: TextGroup) -> Bool {
-        a.fadeTail == b.fadeTail && a.highlights == b.highlights && a.blocks.count == b.blocks.count
+        a.messageID == b.messageID && a.fadeTail == b.fadeTail && a.highlights == b.highlights
+            && a.answerHighlights == b.answerHighlights && a.blocks.count == b.blocks.count
             && zip(a.blocks, b.blocks).allSatisfy { $0 === $1 }
     }
 
@@ -242,9 +247,16 @@ struct TextGroup: View, Equatable {
         }
     }
 
-    var body: some View {
+    static func renderedText(from blocks: [MDBlock], startingAt index: Int = 0,
+                             onBlockEnd: ((Int) -> Void)? = nil) -> NSAttributedString {
+        if index == 0, blocks.count == 1, !isCode(blocks[0]) {
+            let text = blocks[0].ns
+            onBlockEnd?(text.length)
+            return text
+        }
         let text = NSMutableAttributedString()
-        for (i, b) in blocks.enumerated() {
+        for i in index..<blocks.count {
+            let b = blocks[i]
             if i > 0 { text.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 14)])) }
             // A code block first: AppKit drops the space above the first
             // paragraph, so a hairline of a paragraph goes before it.
@@ -266,29 +278,44 @@ struct TextGroup: View, Equatable {
             } else {
                 text.append(b.ns)
             }
+            onBlockEnd?(text.length)
         }
-        return SelectableText(text: styled(text, highlights: highlights, fadeTail: fadeTail), restyle: highlights.hashValue)
+        return text
+    }
+
+    var body: some View {
+        SelectableText(messageID: messageID, group: self)
     }
 }
 
 // Highlights (soft yellow) and the streaming fade-in on AppKit text.
-func styled(_ base: NSAttributedString, highlights: [String], fadeTail: Int) -> NSAttributedString {
-    guard !highlights.isEmpty || fadeTail > 0 else { return base }
+func styled(_ base: NSAttributedString, highlights: [String], answerHighlights: [AnswerHighlight] = [], fadeTail: Int) -> NSAttributedString {
+    guard !highlights.isEmpty || !answerHighlights.isEmpty || fadeTail > 0 else { return base }
     let a = NSMutableAttributedString(attributedString: base)
-    let text = a.string as NSString
+    for mark in answerHighlights where mark.range.lowerBound >= 0 && mark.range.upperBound <= base.length && !mark.range.isEmpty {
+        let range = NSRange(mark.range)
+        // The same message can still be streaming and change how its Markdown renders.
+        if base.attributedSubstring(from: range).withLatex == mark.quote {
+            a.addAttribute(.backgroundColor, value: markColor(false), range: range)
+        }
+    }
     for raw in highlights where !raw.isEmpty {
         let (part, find) = markPart(raw)
         for r in base.ranges(ofLatexText: part) {
             a.addAttribute(.backgroundColor, value: markColor(find), range: r)
         }
     }
-    let n = min(fadeTail, text.length)
+    applyAnswerFade(a, length: fadeTail)
+    return a
+}
+
+private func applyAnswerFade(_ text: NSMutableAttributedString, length: Int) {
+    let n = min(length, text.length)
     for k in 0..<n {
         let opacity = 1 - Double(k + 1) / Double(n + 1)
-        a.addAttribute(.foregroundColor, value: ChatStyle.answerText(alpha: 0.15 + 0.85 * opacity),
-                       range: NSRange(location: text.length - n + k, length: 1))
+        text.addAttribute(.foregroundColor, value: ChatStyle.answerText(alpha: 0.15 + 0.85 * opacity),
+                          range: NSRange(location: text.length - n + k, length: 1))
     }
-    return a
 }
 
 // Gaps matching the stacked layout this replaced: between blocks 10 pt
@@ -429,6 +456,7 @@ final class CodeInfo: NSObject {
 // The message text: code blocks get a rounded box, their language and, on
 // hover, a Copy button.
 final class MessageTextView: NSTextView {
+    var messageID: UUID?
     // Clicking, selecting a paragraph or the whole text asks AppKit to bring
     // the selection into view, which in the chat's lazy list scrolled it
     // far off. The chat scrolls itself; dragging past an edge still does.
@@ -450,12 +478,29 @@ final class MessageTextView: NSTextView {
     private var hovered: Int?
     private var copied: Int?
 
+    // Plain messages have no overlays at any width. Remember the empty
+    // result across repeated layout passes until the attributed text changes.
+    private var noOverlays = false
+
+    private var overlayLayout: NSRect?
+
+    func textReplaced() {
+        noOverlays = false
+        overlayLayout = nil
+    }
+
     // After layout: where the code boxes are.
     func refreshCodeBoxes() {
-        guard let storage = textStorage, let layout = layoutManager, let container = textContainer else { return }
+        guard !noOverlays, let storage = textStorage, let layout = layoutManager, let container = textContainer else { return }
+        // SwiftUI can measure the same text several times per frame.
+        let geometry = NSRect(origin: textContainerOrigin, size: container.containerSize)
+        guard geometry != overlayLayout else { return }
+        overlayLayout = geometry
+        var hasOverlayAttributes = false
         var found: [(NSRect, CodeInfo)] = []
         storage.enumerateAttribute(.tapChatCode, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
             guard let info = value as? CodeInfo, range.length > 0 else { return }
+            hasOverlayAttributes = true
             let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             guard glyphs.length > 0 else { return }
             // From its first and last lines (inside the block's padding: 28 pt
@@ -471,6 +516,7 @@ final class MessageTextView: NSTextView {
         var cards: [(NSRect, FileInfo)] = []
         storage.enumerateAttribute(.tapChatFile, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
             guard let info = value as? FileInfo, range.length > 0 else { return }
+            hasOverlayAttributes = true
             let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             guard glyphs.length > 0 else { return }
             let first = layout.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
@@ -482,6 +528,7 @@ final class MessageTextView: NSTextView {
             cards.append((rect.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y), info))
         }
         files = cards
+        noOverlays = !hasOverlayAttributes
         layoutFileButtons()
         layoutButtons()
         needsDisplay = true
@@ -513,8 +560,6 @@ final class MessageTextView: NSTextView {
             b.isBordered = false
             b.font = .systemFont(ofSize: 11)
             b.contentTintColor = .secondaryLabelColor
-            b.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 10, weight: .regular))
             b.imagePosition = .imageLeading
             addSubview(b)
             buttons.append(b)
@@ -523,10 +568,13 @@ final class MessageTextView: NSTextView {
         for (i, b) in buttons.enumerated() {
             b.tag = i
             let done = copied == i
-            b.title = done ? "Copied" : "Copy"
-            b.image = NSImage(systemSymbolName: done ? "checkmark" : "doc.on.doc", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 10, weight: .regular))
-            b.sizeToFit()
+            let title = done ? "Copied" : "Copy"
+            if b.image == nil || b.title != title {
+                b.title = title
+                b.image = NSImage(systemSymbolName: done ? "checkmark" : "doc.on.doc", accessibilityDescription: nil)?
+                    .withSymbolConfiguration(.init(pointSize: 10, weight: .regular))
+                b.sizeToFit()
+            }
             let r = boxes[i].rect
             b.setFrameOrigin(NSPoint(x: r.maxX - b.frame.width - 10, y: r.minY + 5))
             b.isHidden = hovered != i && !done
@@ -734,6 +782,15 @@ func listText(_ items: [MDListItem]) -> NSAttributedString {
 private let unbroken = try! NSRegularExpression(pattern: "\\S+")
 
 func tableText(_ rows: [[AttributedString]]) -> NSAttributedString {
+    // A jagged table with one very wide row otherwise creates rows × columns
+    // text blocks, mostly empty. Preserve each cell in selectable tab-separated rows.
+    let width = rows.lazy.map(\.count).max() ?? 0
+    if width > 16 || width > 4096 / max(rows.count, 1) {
+        let lines = rows.map { row in row.map { String($0.characters) }.joined(separator: "\t") }
+        return NSAttributedString(string: lines.joined(separator: "\n"),
+                                  attributes: [.font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+                                               .foregroundColor: NSColor.labelColor])
+    }
     let cells = rows.enumerated().map { r, row in row.map { nsInline($0, size: 13, weight: r == 0 ? .semibold : .regular) } }
     let columns = cells.map(\.count).max() ?? 0
     guard columns > 0 else { return NSAttributedString() }
@@ -752,9 +809,11 @@ func tableText(_ rows: [[AttributedString]]) -> NSAttributedString {
     }
     // Shares of the width by widest cell; at least room for the longest word
     // (and the 14 pt gap) in a narrowish window (380 pt), and 12%.
-    var share = natural.map { $0 / natural.reduce(0, +) * 100 }
+    let totalWidth = natural.reduce(0, +)
+    var share = natural.map { $0 / totalWidth * 100 }
     share = zip(share, word).map { max($0, 12, ($1 + 16) / 380 * 100) }
-    share = share.map { $0 / share.reduce(0, +) * 100 }
+    let totalShare = share.reduce(0, +)
+    share = share.map { $0 / totalShare * 100 }
     let table = NSTextTable()
     table.numberOfColumns = columns
     table.layoutAlgorithm = .automaticLayoutAlgorithm
@@ -788,17 +847,78 @@ func tableText(_ rows: [[AttributedString]]) -> NSAttributedString {
 // Read-only, selectable text drawn by AppKit, as tall as it needs at the
 // width it's given (or as wide as its lines, with `wraps` off).
 struct SelectableText: NSViewRepresentable {
-    let text: NSAttributedString
+    var text: NSAttributedString?
     var wraps = true
-    // Changes when styling earlier in the text changes (highlights): then
-    // the whole text is replaced, not just its end.
-    var restyle = 0
+    var messageID: UUID?
+    var group: TextGroup?
 
-    final class Coordinator { var restyle = 0; var colors = ChatStyle.shared.version }
+    final class Coordinator {
+        private var previous: [MDBlock] = []
+        private var ends: [Int] = []
+        private var fade = 0
+        private var colors = ChatStyle.shared.version
+
+        // Stable parsed blocks are shared by identity. Keep their TextKit
+        // storage intact and assemble just the changing suffix. Include any
+        // block touched by the old or new fade, even after a rewrite.
+        func update(_ storage: NSTextStorage, group: TextGroup) -> Bool {
+            let blocks = group.blocks
+            let marked = !group.highlights.isEmpty || !group.answerHighlights.isEmpty
+            let version = ChatStyle.shared.version
+            // While the last few letters brighten, the Markdown and glyph
+            // positions are unchanged. Only restore the old tail's colors.
+            if !marked, version == colors, ends.last == storage.length,
+               blocks.count == 1, previous.first === blocks[0],
+               case .paragraph = blocks[0].kind {
+                let n = min(group.fadeTail, storage.length)
+                let old = min(fade, storage.length)
+                fade = group.fadeTail
+                guard n != old else { return false }
+                storage.beginEditing()
+                if old > n {
+                    let restored = NSRange(location: storage.length - old, length: old - n)
+                    blocks[0].ns.enumerateAttribute(.foregroundColor, in: restored) { color, span, _ in
+                        if let color { storage.addAttribute(.foregroundColor, value: color, range: span) }
+                        else { storage.removeAttribute(.foregroundColor, range: span) }
+                    }
+                }
+                applyAnswerFade(storage, length: n)
+                storage.endEditing()
+                return false   // No replaced characters or changed overlays.
+            }
+            var keep = 0
+            if !marked, version == colors, ends.last == storage.length {
+                while keep < min(previous.count, blocks.count), previous[keep] === blocks[keep] {
+                    keep += 1
+                }
+                // Even deleting the entire suffix can move the fade into
+                // the retained prefix. Include enough text for either fade.
+                let limit = (keep == 0 ? 0 : ends[keep - 1]) - max(fade, group.fadeTail)
+                while keep > 0, ends[keep - 1] > limit { keep -= 1 }
+            }
+            let offset = keep == 0 ? 0 : ends[keep - 1]
+            ends.removeLast(ends.count - keep)
+            let suffix = TextGroup.renderedText(from: blocks, startingAt: keep) { length in
+                if !marked { self.ends.append(offset + length) }
+            }
+            let replacement = styled(suffix, highlights: group.highlights,
+                                     answerHighlights: group.answerHighlights, fadeTail: group.fadeTail)
+            previous = marked ? [] : blocks
+            colors = version
+            fade = group.fadeTail
+            let old = NSRange(location: offset, length: storage.length - offset)
+            if old.length == replacement.length, storage.attributedSubstring(from: old).isEqual(to: replacement) {
+                return false
+            }
+            storage.replaceCharacters(in: old, with: replacement)
+            return true
+        }
+    }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeNSView(context: Context) -> NSTextView {
+    func makeNSView(context: Context) -> MessageTextView {
         let tv = MessageTextView(usingTextLayoutManager: false)
+        tv.messageID = messageID
         tv.isEditable = false
         tv.isSelectable = true
         tv.drawsBackground = false
@@ -807,49 +927,30 @@ struct SelectableText: NSViewRepresentable {
         tv.textContainer?.widthTracksTextView = false
         tv.isVerticallyResizable = false
         tv.isHorizontallyResizable = false
-        tv.textStorage?.setAttributedString(text)
-        context.coordinator.restyle = restyle
+        updateNSView(tv, context: context)
         return tv
     }
 
-    // While an answer streams in, only its end changes (new text, the fade):
-    // the end is replaced from a little before where the old and new texts
-    // part, so only that much is laid out again.
-    func updateNSView(_ tv: NSTextView, context: Context) {
+    func updateNSView(_ tv: MessageTextView, context: Context) {
+        tv.messageID = messageID
         guard let storage = tv.textStorage else { return }
-        let old = storage.string as NSString, new = text.string as NSString
-        var start = max(0, min(old.length, new.length) - 120)
-        // A code block or table reaching into the replaced end is replaced
-        // whole (one box; one table, its cells sharing one NSTextTable).
-        for key in [NSAttributedString.Key.tapChatCode, .tapChatTable, .tapChatFile] where start > 0 && start < new.length {
-            var whole = NSRange()
-            if text.attribute(key, at: start, longestEffectiveRange: &whole, in: NSRange(location: 0, length: new.length)) != nil {
-                start = whole.location
-            }
-        }
-        // Colors changed (Settings): the same text in new colors, so all of it.
-        let colors = ChatStyle.shared.version
-        if context.coordinator.restyle == restyle, context.coordinator.colors == colors, start > 0,
-           old.substring(to: start) == new.substring(to: start) {
-            let tail = text.attributedSubstring(from: NSRange(location: start, length: new.length - start))
-            if !storage.attributedSubstring(from: NSRange(location: start, length: old.length - start)).isEqual(to: tail) {
-                storage.replaceCharacters(in: NSRange(location: start, length: old.length - start), with: tail)
-            }
-        } else if !storage.isEqual(to: text) {
+        if let group {
+            if context.coordinator.update(storage, group: group) { tv.textReplaced() }
+        } else if let text, !storage.isEqual(to: text) {
+            tv.textReplaced()
             storage.setAttributedString(text)
         }
-        context.coordinator.restyle = restyle
-        context.coordinator.colors = colors
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView tv: NSTextView, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView tv: MessageTextView, context: Context) -> CGSize? {
         guard let container = tv.textContainer, let layout = tv.layoutManager else { return nil }
         let width = wraps ? (proposal.width ?? 400) : 100_000
-        container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+        let size = NSSize(width: width, height: .greatestFiniteMagnitude)
+        if container.containerSize != size { container.containerSize = size }
         layout.ensureLayout(for: container)
-        (tv as? MessageTextView)?.refreshCodeBoxes()
+        tv.refreshCodeBoxes()
         let used = layout.usedRect(for: container)
-        let height = max(used.height, (tv as? MessageTextView)?.cardsBottom ?? 0)
+        let height = max(used.height, tv.cardsBottom)
         return CGSize(width: wraps ? width : ceil(used.width), height: ceil(height))
     }
 }
@@ -900,6 +1001,19 @@ func inlineMarkdown(_ s: String) -> AttributedString {
     func md(_ s: String) -> AttributedString {
         (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
     }
+    // Multi-megabyte unbroken lines (e.g. JSON) need neither math tokenization
+    // nor Markdown's inline parser. Keep every character selectable.
+    if s.utf8.count > 512 * 1024 && !s.utf8.contains(10) { return AttributedString(s) }
+    // A single line of ordinary prose has no Markdown delimiters, escapes,
+    // entities, math or automatic links. Keep the parser for ambiguous input.
+    if !s.utf8.contains(where: { byte in
+        switch byte {
+        case 0...31, 36, 38, 42, 58, 60, 62, 64, 91...93, 95, 96, 126: return true
+        default: return false
+        }
+    }) && !s.contains("www.") && !s.contains("WWW.") {
+        return AttributedString(s)
+    }
     let parts = mathSegments(s)
     guard parts.contains(where: \.isMath) else { return md(s) }
     // Formulas stand in as tokens while the Markdown is parsed (it would eat
@@ -936,20 +1050,15 @@ struct ParseResult {
 }
 
 func parseBlocks(_ text: Substring) -> ParseResult {
+    if text.utf8.count > 512 * 1024, !text.utf8.contains(10), text.first == "{" || text.first == "[" {
+        return ParseResult(blocks: [MDBlock(.paragraph(AttributedString(String(text))))], stableCount: 0, stableEnd: 0)
+    }
     var blocks: [MDBlock] = []
     var para: [Substring] = []
     var list: [(marker: String, text: String, indent: Int)] = []
     var quote: [String] = []
     var table: [[String]] = []
-    let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-    // UTF-8 offset where each line starts.
-    var starts: [Int] = []
-    starts.reserveCapacity(lines.count + 1)
-    var offset = 0
-    for line in lines {
-        starts.append(offset)
-        offset += line.utf8.count + 1
-    }
+    let lines = text.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
     var stableCount = 0, stableEnd = 0
     var i = 0
 
@@ -967,7 +1076,7 @@ func parseBlocks(_ text: Substring) -> ParseResult {
     func checkpoint(after last: Int) {
         guard last < lines.count - 1, para.isEmpty, list.isEmpty, quote.isEmpty, table.isEmpty else { return }
         stableCount = blocks.count
-        stableEnd = starts[last + 1]
+        stableEnd = text.utf8.distance(from: text.startIndex, to: lines[last + 1].startIndex)
     }
 
     while i < lines.count {
@@ -1094,7 +1203,8 @@ final class MarkdownCache {
     static let shared = MarkdownCache()
     private var docs: [UUID: MarkdownDocument] = [:]
     private var order: [UUID] = []
-    private let limit = 600
+    private let limit = 160
+    private var preparation: BlockOperation?
 
     func blocks(for id: UUID, text: String) -> [MDBlock] {
         if let doc = docs[id] { return doc.update(text) }
@@ -1115,28 +1225,46 @@ final class MarkdownCache {
         }
     }
 
+    func cancelPreparation() {
+        preparation?.cancel()
+        preparation = nil
+    }
+
     func removeAll() {
+        cancelPreparation()
         docs = [:]
         order = []
     }
 
-    // Parses a chat's latest answers off the main thread, newest first, so
-    // they're ready before they scroll into view. At most 200: well under the
-    // cache's limit, so they never push out the ones on screen.
+    // Warm the nearby answers only. A new chat, closing the window or
+    // changing styles invalidates both queued work and pending deliveries.
     func prepare(_ messages: [Message]) {
-        let latest = messages.reversed().filter { $0.role == .assistant && !$0.text.isEmpty }.prefix(200)
-        let todo: [(UUID, String)] = latest.filter { !contains($0.id) }.map { ($0.id, $0.text) }
+        cancelPreparation()
+        var todo: [(UUID, String)] = []
+        var bytes = 0
+        let nearby = messages.reversed().lazy.filter { $0.role == .assistant && !$0.text.isEmpty }.prefix(32)
+        for message in nearby {
+            guard !contains(message.id) else { continue }
+            bytes += message.text.utf8.count
+            if bytes > 512 * 1024 { break }
+            todo.append((message.id, message.text))
+        }
         guard !todo.isEmpty else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            // In batches, so the first answers are ready soon.
-            for batch in stride(from: 0, to: todo.count, by: 20).map({ Array(todo[$0..<min($0 + 20, todo.count)]) }) {
-                let parsed = batch.map { ($0.0, $0.1, parseBlocks(Substring($0.1))) }
-                DispatchQueue.main.async {
-                    for (id, text, result) in parsed where !self.contains(id) {
-                        self.insert(id, MarkdownDocument(text: text, parsed: result))
-                    }
+        let operation = BlockOperation()
+        preparation = operation
+        operation.addExecutionBlock { [weak operation, weak self, todo] in
+            for (id, text) in todo {
+                guard operation?.isCancelled == false else { return }
+                let parsed = autoreleasepool { parseBlocks(Substring(text)) }
+                DispatchQueue.main.async { [weak operation, weak self] in
+                    guard let self, let operation, self.preparation === operation, !self.contains(id) else { return }
+                    self.insert(id, MarkdownDocument(text: text, parsed: parsed))
                 }
             }
+            DispatchQueue.main.async { [weak operation, weak self] in
+                if let self, self.preparation === operation { self.preparation = nil }
+            }
         }
+        DispatchQueue.global(qos: .userInitiated).async { operation.start() }
     }
 }

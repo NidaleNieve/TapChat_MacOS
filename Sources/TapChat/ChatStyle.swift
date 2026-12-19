@@ -438,8 +438,8 @@ enum CodeScanner {
     private static let maxLength = 80_000
 
     static func tokens(_ code: String, language: String) -> [(NSRange, CodeToken)] {
+        guard !code.isEmpty, code.utf16.count <= maxLength else { return [] }
         let s = Array(code.utf16)
-        guard !s.isEmpty, s.count <= maxLength else { return [] }
         let lower = language.lowercased()
         return scan(s, from: 0, language: language, lower: lower, keyed: lower.hasPrefix("json") || lower == "yaml" || lower == "yml")
     }
